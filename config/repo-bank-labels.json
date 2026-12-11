@@ -1,0 +1,41 @@
+{
+  "_comment": "install.sh 会把这个 group 追加到指定仓库库现有的 entity_labels 里（读现有配置、整组一起写回，不会冲掉插件自己的 knowledge 组）。",
+  "group": {
+    "key": "personal",
+    "tag": true,
+    "type": "multi-values",
+    "fields": {},
+    "values": [
+      {
+        "value": "纠正",
+        "description": "The user rejected what the assistant did or proposed, and said what should have been done instead."
+      },
+      {
+        "value": "拍板",
+        "description": "The user chose one option among several, settling a question that was open."
+      },
+      {
+        "value": "偏好",
+        "description": "A durable preference of the user about how work should be done, how they want to be communicated with, or what they value."
+      },
+      {
+        "value": "表态",
+        "description": "The user reacted to the assistant's output — said it is good, bad, too heavy, too long, or hard to understand."
+      },
+      {
+        "value": "新事实",
+        "description": "A new fact about the user themselves or their environment (role, team, tools, machine, constraints)."
+      },
+      {
+        "value": "踩坑",
+        "description": "The assistant's approach failed and an assumption it held was disproved."
+      },
+      {
+        "value": "差值",
+        "description": "The assistant's draft and the user's final version differ in a way that reveals a principle the user holds."
+      }
+    ],
+    "optional": true,
+    "description": "Mark a fact ONLY when it is about the USER AS A PERSON. Leave EMPTY for anything about a project's code, architecture, tools, tests or technical content, and for the assistant's own actions."
+  }
+}

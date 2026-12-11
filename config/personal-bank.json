@@ -1,0 +1,45 @@
+{
+  "_comment": "personal 库的 bank config，install.sh 会 PATCH 到 /v1/default/banks/{bank}/config（body 包一层 updates）。词表可按自己的习惯改。",
+  "retain_mission": "This bank stores ONLY durable knowledge about the USER as a person — never about a project's code, tools or technical content, and never about the assistant's own actions.\n\nExtract ONE fact per distinct item. Never merge a decision with a reaction, or two separate corrections, into a single fact. If the user both chose an option and said they did not understand the previous answer, that is TWO facts.\n\nCapture:\n- preferences about how work should be done and how the user wants to be communicated with\n- corrections the user made to the assistant: what was wrong, and what they said should have been done instead\n- decisions the user personally made among options, and what they rejected\n- reactions to the assistant's output: too heavy, too long, hard to understand, good, wrong\n- facts about the user's own role, team, tools, machine and constraints\n- approaches that failed and disproved an assumption\n\nKeep the user's own words as evidence whenever they stated a rule, a preference or a decision.\n\nIgnore: project code, architecture, tests, commits, file paths, numbers describing current state, and anything ephemeral (what is running now, today's task, a one-off command).",
+  "observations_mission": "Consolidate durable understanding of the USER as a person: stable preferences, working style, how they want to be communicated with, principles they hold, and the corrections they repeatedly have to make. Preserve the user's own wording for rules and preferences. When a preference changed over time, keep the earlier version as history and say what replaced it. Attribute a statement to the user ONLY when the user actually said it — never attribute the assistant's own statements, summaries, explanations or actions to the user. Ignore one-off events and ephemeral state.",
+  "entity_labels": [
+    {
+      "key": "personal",
+      "tag": true,
+      "type": "multi-values",
+      "fields": {},
+      "values": [
+        {
+          "value": "纠正",
+          "description": "The user rejected what the assistant did or proposed, and said what should have been done instead."
+        },
+        {
+          "value": "拍板",
+          "description": "The user chose one option among several, settling a question that was open."
+        },
+        {
+          "value": "偏好",
+          "description": "A durable preference of the user about how work should be done, how they want to be communicated with, or what they value."
+        },
+        {
+          "value": "表态",
+          "description": "The user reacted to the assistant's output — said it is good, bad, too heavy, too long, or hard to understand."
+        },
+        {
+          "value": "新事实",
+          "description": "A new fact about the user themselves or their environment (role, team, tools, machine, constraints)."
+        },
+        {
+          "value": "踩坑",
+          "description": "The assistant's approach failed and an assumption it held was disproved."
+        },
+        {
+          "value": "差值",
+          "description": "The assistant's draft and the user's final version differ in a way that reveals a principle the user holds."
+        }
+      ],
+      "optional": true,
+      "description": "Mark a fact ONLY when it is about the USER AS A PERSON. Leave EMPTY for anything about a project's code, architecture, tools, tests or technical content, and for the assistant's own actions."
+    }
+  ]
+}
