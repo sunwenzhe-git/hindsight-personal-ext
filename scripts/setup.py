@@ -11,6 +11,7 @@ import pathlib
 import shlex
 import subprocess
 import sys
+import time
 import urllib.parse
 import urllib.request
 
@@ -227,6 +228,117 @@ def install_cron(python_bin, home, hour, banks):
     print(f"  crontab 已写：每天 {hour}:00 跑 personal-sync.py（库：{', '.join(banks)}）")
 
 
+# ---------------------------------------------------------------- install config
+
+INSTALL_CONFIG_NAME = "personal-ext-install.json"
+
+
+def install_config_path(home):
+    return pathlib.Path(home) / INSTALL_CONFIG_NAME
+
+
+def load_install_config(home):
+    """读上次安装参数。损坏或格式不对按「没有存档」处理，不中断安装。"""
+    p = install_config_path(home)
+    if not p.exists():
+        return None
+    try:
+        d = json.loads(p.read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        print(f"  安装存档 {p} 无法解析（{e}），按没有存档处理。", file=sys.stderr)
+        return None
+    if not isinstance(d, dict):
+        print(f"  安装存档 {p} 格式不对，按没有存档处理。", file=sys.stderr)
+        return None
+    return d
+
+
+def save_install_config(home, repo_banks, hosts, cron_hour):
+    """原子写入安装参数。只存参数，不存任何密钥。"""
+    p = install_config_path(home)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    data = {
+        "schema": 1,
+        "repo_banks": repo_banks,
+        "hosts": hosts,
+        "cron_hour": cron_hour,
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+    }
+    tmp = p.with_name(p.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+    os.replace(tmp, p)
+    print(f"  安装参数已存到 {p}（不含任何密钥）")
+
+
+def detect_hosts():
+    home = pathlib.Path.home()
+    candidates = {
+        "qoder": home / ".qoder-cn",
+        "claude-code": home / ".claude",
+        "zcode": home / ".zcode" / "cli",
+        "pi": home / ".pi" / "agent",
+    }
+    return [h for h, p in candidates.items() if p.exists()]
+
+
+def bank_ids():
+    d = api("GET", "/v1/default/banks")
+    items = d if isinstance(d, list) else (d.get("banks") or [])
+    return [b.get("bank_id") for b in items if b.get("bank_id")]
+
+
+def _split_csv(s):
+    return [x.strip() for x in s.split(",") if x.strip()]
+
+
+def _ask(prompt, default):
+    try:
+        ans = input(prompt).strip()
+    except EOFError:
+        print("\n输入中断，安装取消。", file=sys.stderr)
+        sys.exit(2)
+    return ans or default
+
+
+def interactive_wizard(saved=None):
+    """首次安装：三个问题，回车全用默认。能探测的先探测成默认值。"""
+    saved = saved or {}
+    print("首次安装：三个问题，回车用默认值。\n")
+
+    detected = detect_hosts()
+    default_hosts = saved.get("hosts") or detected
+    hosts_raw = _ask(
+        f"要挂哪些宿主？逗号分隔（{'/'.join(KNOWN_HOSTS)}）"
+        f"[{','.join(default_hosts) or '无'}]: ",
+        ",".join(default_hosts))
+    hosts = _split_csv(hosts_raw)
+    unknown = [h for h in hosts if h not in KNOWN_HOSTS]
+    if unknown:
+        print(f"  忽略未知宿主：{', '.join(unknown)}", file=sys.stderr)
+    hosts = [h for h in hosts if h in KNOWN_HOSTS]
+
+    try:
+        banks = bank_ids()
+    except Exception:
+        banks = []
+    default_banks = saved.get("repo_banks") or [b for b in banks if b.startswith("coding-agent::")]
+    banks_raw = _ask(
+        f"要加 personal 词表的仓库库？逗号分隔（回车={','.join(default_banks) or '跳过'}）: ",
+        ",".join(default_banks))
+    repo_banks = _split_csv(banks_raw)
+
+    default_hour = saved.get("cron_hour", 3)
+    hour_raw = _ask(f"每天几点跑搬运？0-23（回车={default_hour}）: ", str(default_hour))
+    try:
+        hour = int(hour_raw)
+    except ValueError:
+        hour = 3
+    if not 0 <= hour <= 23:
+        print("  小时不在 0-23，改用 3。", file=sys.stderr)
+        hour = 3
+    return repo_banks, hosts, hour
+
+
 # ---------------------------------------------------------------- main
 
 def main():
@@ -235,15 +347,38 @@ def main():
     ap.add_argument("--host", action="append", default=[], help="qoder / claude-code / zcode / pi，可重复")
     ap.add_argument("--hindsight-home", default=str(pathlib.Path.home() / ".hindsight"))
     ap.add_argument("--python", default=sys.executable)
-    ap.add_argument("--cron-hour", type=int, default=3)
+    ap.add_argument("--cron-hour", type=int, default=None, help="每天几点跑搬运，默认 3（或上次安装值）")
     ap.add_argument("--no-cron", action="store_true")
     ap.add_argument("--no-hooks", action="store_true")
+    ap.add_argument("--interactive", action="store_true",
+                    help="强制进入首次安装引导（stdin 不是终端时也可用，需喂入答案）")
     args = ap.parse_args()
 
     unknown = [h for h in args.host if h not in KNOWN_HOSTS]
     if unknown:
         print(f"未知宿主：{', '.join(unknown)}；支持：{', '.join(KNOWN_HOSTS)}", file=sys.stderr)
         sys.exit(2)
+
+    saved = load_install_config(args.hindsight_home)
+    no_params = (not args.repo_bank and not args.host and args.cron_hour is None
+                 and not args.no_cron and not args.no_hooks)
+
+    if args.interactive:
+        mode = "wizard"
+    elif no_params:
+        if saved:
+            mode = "saved"
+        elif sys.stdin.isatty():
+            mode = "wizard"
+        else:
+            print("没有安装参数，也没有上次安装记录，且当前不是交互终端。", file=sys.stderr)
+            print("请显式传参，例如：", file=sys.stderr)
+            print("  ./install.sh --repo-bank coding-agent::my-project --host qoder", file=sys.stderr)
+            print("或在终端直接运行 ./install.sh 进入引导；脚本里可加 --interactive 并喂入答案。",
+                  file=sys.stderr)
+            sys.exit(2)
+    else:
+        mode = "args"
 
     try:
         api("GET", "/health", timeout=10)
@@ -252,33 +387,62 @@ def main():
         sys.exit(1)
     print(f"Hindsight API 可达：{API}\n")
 
+    if mode == "wizard":
+        repo_banks, hosts, hour = interactive_wizard(saved)
+    elif mode == "saved":
+        repo_banks = saved.get("repo_banks") or []
+        hosts = [h for h in (saved.get("hosts") or []) if h in KNOWN_HOSTS]
+        hour = saved.get("cron_hour", 3)
+        if not isinstance(hour, int) or not 0 <= hour <= 23:
+            hour = 3
+        print(f"使用上次安装参数：仓库库={repo_banks or '无'}，宿主={hosts or '无'}，cron={hour} 点\n")
+    else:
+        repo_banks, hosts = args.repo_bank, args.host
+        hour = 3 if args.cron_hour is None else args.cron_hour
+        if saved:
+            if not args.repo_bank:
+                repo_banks = saved.get("repo_banks") or []
+            if not args.host:
+                hosts = [h for h in (saved.get("hosts") or []) if h in KNOWN_HOSTS]
+            if args.cron_hour is None:
+                saved_hour = saved.get("cron_hour", 3)
+                hour = saved_hour if isinstance(saved_hour, int) and 0 <= saved_hour <= 23 else 3
+            print("未指定的参数沿用上次安装值。")
+
+    if not 0 <= hour <= 23:
+        print(f"cron 小时 {hour} 不在 0-23，改用 3。", file=sys.stderr)
+        hour = 3
+
     print(f"[1] personal 库")
     ensure_personal_bank()
 
-    if args.repo_bank:
+    if repo_banks:
         print(f"\n[2] 仓库库加 personal 词表")
-        for bank in args.repo_bank:
+        for bank in repo_banks:
             add_labels_to_repo_bank(bank)
     else:
-        print("\n[2] 未指定 --repo-bank，跳过仓库库词表")
+        print("\n[2] 未指定仓库库，跳过词表")
 
-    if args.host and not args.no_hooks:
+    if hosts and not args.no_hooks:
         print(f"\n[3] 挂 hook")
-        install_hooks(args.host, args.python, args.hindsight_home)
+        install_hooks(hosts, args.python, args.hindsight_home)
     else:
-        print("\n[3] 未指定 --host 或 --no-hooks，跳过 hook")
+        print("\n[3] 无宿主或 --no-hooks，跳过 hook")
 
     if not args.no_cron:
         print(f"\n[4] 定时搬运")
         env_banks = [b.strip() for b in os.environ.get("HINDSIGHT_REPO_BANKS", "").split(",")
                      if b.strip()]
-        install_cron(args.python, args.hindsight_home, args.cron_hour, args.repo_bank or env_banks)
+        install_cron(args.python, args.hindsight_home, hour, repo_banks or env_banks)
     else:
         print("\n[4] --no-cron，跳过定时任务")
+
+    save_install_config(args.hindsight_home, repo_banks, hosts, hour)
 
     print("\n装好了。验证：")
     print(f"  python3 {pathlib.Path(args.hindsight_home) / 'personal-sync.py'}          # dry-run 看要搬什么")
     print(f"  python3 {pathlib.Path(args.hindsight_home) / 'personal-inject.py'}       # 看常驻层注入内容")
+    print(f"  更新：./update.sh（拉取 + 按存档参数重装）")
 
 
 if __name__ == "__main__":

@@ -6,12 +6,110 @@ Hindsight 官方的 coding-agent 插件做的是**仓库记忆**——每个项�
 
 解决的问题很具体：**AI 反复被你纠正，下次还是犯同样的错。**
 
+## 它解决什么问题
+
+- **跨项目、跨工具失忆**：仓库记忆只在一个项目里有效，换个目录、换个宿主就从头开始。
+- **纠正不产生持久学习**：你改的是这一版稿子，AI 没记住「为什么终版被你接受」，下次同类任务照样犯。
+- **个人内容被埋在仓库里**：偏好、拍板混在项目库里，项目换库或结束就带不走。
+
+这套做三件事：把个人内容从仓库库里**发现**出来（打标签）、搬进一个**独立的 personal 库**重新抽取、在每次会话和每次提问时**分层注入**回去。全程不需要你说「记一下」。
+
+## 设计思想
+
+下面每条都对应现有实现，不是愿景。
+
+### 1. 写回交给官方插件，本仓库只做「搬运 + 注入」
+
+对话结束后把内容写回仓库库，这件事已经有官方 coding-agent 插件在做：它负责解析各宿主的 transcript、把路径映射成项目库、处理 MCP 连接。这些是和宿主强绑定、且官方持续维护的部分。
+
+本仓库**不注册 Stop hook、不解析 transcript、不自己写回**，只读官方插件已经写好的仓库库。这样：
+
+- 写回逻辑只有一份，官方插件升级时不会和我们打架；
+- 本仓库的代码量集中在「怎么发现个人内容、怎么注入」，不重复造轮子；
+- 出了写回问题，边界很清楚——先查官方插件，再查搬运。
+
+### 2. 个人记忆与项目记忆分库：隔离换来的「跟着你走」
+
+Hindsight 的 bank 之间**完全隔离**。混在一个库里，就做不到「跨项目跟着你走」：项目库会随项目结束、换仓库、换机器而消失。
+
+所以 personal 内容是**复制**到独立的 `personal` 库，不是移动——仓库库里的原文仍然保留。personal 库只有一份，跨项目、跨宿主；仓库库仍按项目分。两边的职责也不同：
+
+| | 仓库库 | personal 库 |
+|---|---|---|
+| 归谁 | 某个项目 | 你这个人 |
+| 分库 | 每项目一个 | 就一个 |
+| 内容 | 技术决策、代码事实、踩过的坑 | 偏好、纠正、拍板、习惯 |
+| 生命周期 | 项目结束就结束 | 跟着你走 |
+
+实现上：安装器只往仓库库追加一组 `personal` 的 `entity_labels`，不动原有的 `knowledge` 组；搬运脚本只**读**仓库库，把内容写进 personal 库。
+
+### 3. 两层注入：常驻原则与按需召回各管一段
+
+如果把所有原则都在开场注入，结果是噪音墙——你在写代码，却被塞进「课程要一次性生成齐」。而且原则会越攒越多，开场注入会无限膨胀。
+
+所以拆成两层，边界按「影响面」划分：
+
+| | 常驻层（resident） | 按需层（recall） |
+|---|---|---|
+| 什么时候 | 会话开场（SessionStart） | 每次提问（UserPromptSubmit） |
+| 放什么 | 影响每一次回复的通用沟通与协作原则 | 只在特定任务里用得上的原则（写 PPT、排查问题、做分享…） |
+| 怎么来 | `reflect` 归纳，24 小时缓存 | `recall` 按这句话检索，按分数过滤 |
+| 成本 | 首次十几秒（调 LLM），之后读缓存 | 秒级检索，不走 LLM 推理 |
+| 不命中时 | 连缓存都没有就静默退出 | 没有达到阈值就什么都不注入 |
+
+实现上：`personal-inject.py` 用 `MAX_AGE = 24h` 判断缓存是否新鲜；`personal-recall.py` 只取 `types: ["observation"]`，按 `scores.final >= HINDSIGHT_RECALL_THRESHOLD` 过滤，最多 `HINDSIGHT_RECALL_MAX` 条；提问短于 4 个字符直接跳过。
+
+### 4. 搬运的是原文，重抽的是 personal 库自己
+
+仓库库抽取出来的 fact 会把多件事揉成一条。同一段对话，仓库库可能把「用户决定接吧」和「用户说没明白方案」揉进一条 fact；personal 库用原文重抽，能拆成两条。
+
+揉过的 fact 文本再重抽也拆不开——信息在第一遍抽取时就已经丢了。所以搬运脚本取的是 `chunk_id` 对应的**原文**（`GET /chunks/{chunk_id}`），写进 personal 库后，由 personal 库自己的 `retain_mission` / `observations_mission` 做第二遍、更细的抽取。这是「发现」和「抽准」分开：仓库库的标签负责发现，personal 库的 mission 负责抽准。
+
+### 5. reflect，而不是直接注入事件
+
+自动抽取从对话里抽出来的天然是**事件**——「用户决定接吧」「用户选了 B」。直接注入事件对下次任务没用。
+
+`reflect` 会多轮检索 + 推理，把事件归纳成**能照做的原则句**：
+
+```
+事件：用户说「没明白现在个人记忆放在哪、怎么放」
+  ↓ reflect
+原则：方案不清时要先讲清楚——用户表示不明白时，先把存储位置、存放方式和整体方案
+      说明到用户理解，再推进实现。
+```
+
+所以常驻层注入的是 reflect 的产出，不是 observation 的原始复述。
+
+### 6. 本地优先与隐私边界
+
+本仓库没有服务端组件，脚本只连一个地址：`HINDSIGHT_API_URL`（默认 `http://localhost:8919`）。没有遥测、没有第三方上报、没有把数据发到别处。记忆的真相在你自己 Hindsight 的数据库里，仓库里只有脚本和配置模板。
+
+隐私边界也要说清楚：抽取和 reflect 是 **Hindsight 后端模型**在做。如果你的 Hindsight 接的是外部 LLM，内容会按你的 Hindsight 配置发往对应服务——这由你的部署决定，不是本仓库发的。
+
+### 7. 上下文预算：少注入、晚注入、按需注入
+
+注入的内容会占 token，也会干扰当前任务。这里的取舍是：
+
+- **常驻层只放通用原则**：开发机上实测 11 条 / 538 字符；不是把所有原则都塞进去。
+- **按需层只注入相关的**：分数低于阈值不注入，宁可不注入也不凑数；最多 5 条。
+- **用缓存摊薄成本**：reflect 每天最多跑一次，开场读缓存（毫秒级）；reflect 不可用时用旧缓存，连缓存都没有就静默退出，绝不挡住会话。
+- **失败不打扰**：recall 服务不可用、没有命中、输入太短，都直接返回空，不往会话里塞错误。
+
+### 8. 幂等、可卸载、不动用户数据
+
+这是运维层面的四条硬约束：
+
+- **参数有存档**：安装成功把仓库库 / 宿主 / cron 小时写到 `~/.hindsight/personal-ext-install.json`（不含任何密钥）；无参数重跑和 `update.sh` 直接复用，不要求用户记住参数。
+- **安装幂等**：重复跑不会重复挂 hook、不会重复写 cron；写宿主配置前先备份成 `*.hindsight-backup`，再临时文件 + rename 原子写入，中断不会写坏全局配置。
+- **可卸载**：`uninstall.sh` 只删自己注册的 hook、cron 行和脚本；用户自己的 hook、其它 cron、其它扩展原样保留。
+- **不动数据**：卸载**不删** personal 库，也不动仓库库；搬运默认 dry-run，加 `--apply` 才写入；写入失败不消费去重状态，下次会重试。
+
 ## 它怎么工作
 
 ```
 你和 AI 说话
     │
-    ├─ 宿主 hook 自动写回仓库库（Hindsight 官方插件）
+    ├─ 宿主 hook 自动写回仓库库（Hindsight 官方插件，不经过本仓库）
     │      └─ 仓库库配了 entity_labels，抽取时自动给个人内容贴 personal:* 标签
     │
     ├─ 每天定时跑 personal-sync.py：捞带标签的原文片段，搬进 personal 库
@@ -22,29 +120,90 @@ Hindsight 官方的 coding-agent 插件做的是**仓库记忆**——每个项�
            └─ 按需层（你每次提问）：recall 按这句话召回，按相关度阈值过滤
 ```
 
-全程不需要你说「记一下」，也不需要 AI 自觉判断该不该记。
+边界要分清：**写回是官方插件的职责**，本仓库不碰；本仓库只做「搬运 + 注入」。
 
-### 为什么分两层
+## 架构
 
-全量注入 26 条原则是噪音墙——你在写代码，却被注入「课程要一次性生成齐」。而且原则会越攒越多。
+### 组件与职责
 
-- **常驻层**只放影响每一次回复的：怎么说话、怎么提问、怎么推进（实测 11 条，538 字符）
-- **按需层**按你这句话去 recall，只注入真正相关的。你说「帮我写个 PPT」才捞到「分享稿按现场说话写」；你说「写代码」就什么都不注入。
+| 组件 | 文件 | 职责 | 触发方式 |
+|---|---|---|---|
+| 安装器 | `install.sh` + `scripts/setup.py` | 建/更新 personal 库、给仓库库加词表、挂 hook、写 cron；幂等、可回滚 | 手动执行 |
+| 搬运 | `scripts/personal-sync.py` | 从仓库库捞出带 `personal:*` 标签的记忆，取 chunk 原文，写进 personal 库重抽；状态去重 | cron 每天一次 / 手动 |
+| 常驻注入 | `scripts/personal-inject.py` | 会话开场调 `reflect` 归纳通用原则，结果缓存 24 小时；失败降级 | SessionStart hook |
+| 按需注入 | `scripts/personal-recall.py` | 每次提问调 `recall`，按 `scores.final` 阈值过滤后注入 | UserPromptSubmit hook |
+| Pi 扩展 | `scripts/pi/personal-memory.ts` | 在 Pi 上实现同样的两层（常驻只注入一次，按需每轮查） | Pi `before_agent_start` |
+| 配置模板 | `config/personal-bank.json`、`config/repo-bank-labels.json` | personal 库的 mission/词表；追加给仓库库的词表组 | 安装器读取 |
+| 卸载 | `uninstall.sh` | 清 cron、宿主 hook、脚本、安装存档；不动 personal 库数据 | 手动执行 |
+| 更新器 | `update.sh` | `git pull --ff-only` → 按安装存档重跑 `install.sh` | 手动执行 |
 
-阈值用 `recall` 返回的 `scores.final`：实测真相关的第一名 > 0.5，不相关的 < 0.07，默认卡 0.15。这是开发机上的实测值，**你的数据分布可能不同**——先跑几次看分数，再用 `HINDSIGHT_RECALL_THRESHOLD` 调。
-
-### 为什么中间要有 reflect
-
-自动抽取从对话里抽出来的天然是**事件**——「用户决定接吧」「用户选了 B」。这些对下次任务毫无用处。
-
-`reflect` 会多轮检索 + 推理，把事件归纳成**能照做的原则句**：
+### 全链路数据流
 
 ```
-事件：用户说「没明白现在个人记忆放在哪、怎么放」
-  ↓ reflect
-原则：方案不清时要先讲清楚——用户表示不明白时，先把存储位置、存放方式和整体方案
-      说明到用户理解，再推进实现。
+① 采集 / 写回（官方插件，不经过本仓库）
+   用户与 agent 对话
+        └─ Stop hook ──► 仓库库 coding-agent::<项目>
+                          抽取时按 entity_labels 给个人内容贴 personal:* 标签
+
+② 同步 / 重抽（personal-sync.py，cron 每天）
+   memories/list（tags=personal:*, tags_match=any_strict）
+        └─► 按 chunk_id 分组
+              └─► GET /chunks/{chunk_id} 取原文
+                    └─► POST personal 库 /memories
+                          context 明确区分 user / assistant，只让用户的话归给用户
+                          └─► personal 库按自己的 retain_mission 重新抽取
+   去重键：<repo_bank>::<chunk_id>，写成功才落状态；dry-run 默认不写
+
+③ 注入 / 召回（宿主 hook）
+   SessionStart ──► personal-inject.py ──► reflect（24h 缓存）──► 常驻原则
+   UserPromptSubmit ──► personal-recall.py ──► recall（final ≥ 阈值）──► 相关条目
+   Pi：同一个扩展里做两层；已注入过常驻层就不再重复，命中标记就跳过
+
+④ 验证（手动）
+   personal-sync.py（dry-run）→ 看要搬哪些 chunk
+   personal-inject.py         → 看常驻层注入内容
+   recall 的 scores.final     → 看按需层分数分布
 ```
+
+### 数据与存储
+
+- **personal 库**（Hindsight bank，默认名 `personal`）：存搬运进来后重新抽取的事实与 observation；`retain_mission` / `observations_mission` 由 `config/personal-bank.json` 下发。
+- **仓库库**（每个项目一个）：本仓库只往里追加一组 `personal` 的 `entity_labels`，不动原有的 `knowledge` 组。
+- **本机文件**：脚本装到 `~/.hindsight/`；去重状态 `personal-sync-state.json`、常驻层缓存 `personal-principles.json`、日志 `personal-sync.log` 也在这里。缓存里是归纳结果，属于个人内容，**不随仓库分发**。
+- **安装存档**：`~/.hindsight/personal-ext-install.json` 记仓库库 / 宿主 / cron 小时，供无参数重跑和 `update.sh` 使用；只存参数，不含密钥。
+- **仓库本身**：只有脚本和配置模板，没有任何个人数据。
+
+### 部署形态
+
+单机部署，没有本仓库自己的服务端组件：
+
+```
+Hindsight（自托管：API 8919 + 控制台 18919 + Postgres/pgvector）
+        ▲                    ▲
+        │ 搬运/重抽          │ 注入/召回
+        │                    │
+~/.hindsight/ 脚本 ── cron 每天一次 ── 宿主 hook（SessionStart / UserPromptSubmit）
+```
+
+- 常驻进程只有 Hindsight 自己的；本仓库靠 cron + hook 触发，进程启动即结束。
+- 数据流单向：官方插件写回仓库库 → cron 搬进 personal 库 → hook 在开场/提问时注入。
+- 宿主配置由安装器改写；写之前备份为 `*.hindsight-backup`，再原子写入。
+
+### 关键生命周期
+
+**会话进行中（写回）**：对话结束时，官方插件通过宿主注册的 Stop hook 把内容写回当前项目的仓库库（是否注册 Stop hook 由官方插件与宿主决定）。本仓库不参与这一步，也不注册 Stop hook。
+
+**每天定时（同步）**：cron 执行 `personal-sync.py --apply --bank <库>`。脚本按 `personal:*` 标签捞记忆、按 `chunk_id` 去重、取原文、写进 personal 库。写成功才记状态；某条失败下次再试。默认 dry-run，cron 里显式加 `--apply`。
+
+**会话启动（常驻注入）**：`personal-inject.py` 先看缓存是否在 24 小时内。新鲜就直接用；过期就调 `reflect` 重新归纳并写缓存；API 不可用且有旧缓存就用旧的；没有缓存就静默退出。输出 `hookSpecificOutput.additionalContext` 给宿主。
+
+**每次提问（按需召回）**：`personal-recall.py` 从 stdin 读宿主事件 JSON，取出 `prompt`；短于 4 字符跳过；调 `recall` 取 observation，按 `scores.final` 过滤、截断到最多 5 条；没有命中就什么都不输出。失败静默，不打断会话。
+
+**会话结束（边界）**：本仓库没有自己的会话结束动作。个人内容的「入 personal 库」发生在下一次 cron，不在会话结束时；因此 personal 库与仓库库之间会有最多一天的延迟，这是设计上的取舍——换取不依赖宿主 Stop hook、不与官方插件抢写回。
+
+### 设计取舍
+
+为什么 personal 库要独立、为什么搬 chunk 原文而不是已经揉过的 fact、为什么用 reflect 而不是直接注入 observation、阈值是怎么测的——这些都记在 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，包括走过的弯路。
 
 ## 前置依赖
 
@@ -58,10 +217,22 @@ Hindsight 官方的 coding-agent 插件做的是**仓库记忆**——每个项�
 
 ```bash
 git clone https://github.com/sunwenzhe-git/hindsight-personal-ext
-cd hindsight-personal-ext
+cd hindsight-personal-ext && ./install.sh
+```
 
+首次运行会问三个问题（回车全用默认，能探测的先探测）：
+
+1. 挂哪些宿主（自动探测已装的 `qoder` / `claude-code` / `zcode` / `pi`）
+2. 给哪些仓库库加 personal 词表（自动列出已有的 `coding-agent::*`）
+3. 每天几点跑搬运（默认 3）
+
+答案会存到 `~/.hindsight/personal-ext-install.json`，以后重装、更新都不用再传参数。脚本或 CI 里可以显式传参，完全不交互：
+
+```bash
 ./install.sh --repo-bank coding-agent::my-project --host qoder --host zcode
 ```
+
+无参数、无存档、且 stdin 不是终端时，会直接报错退出（不会挂起等输入）；要在这类环境走引导，加 `--interactive` 并喂入答案。
 
 参数：
 
@@ -69,10 +240,44 @@ cd hindsight-personal-ext
 |---|---|
 | `--repo-bank <id>` | 要加 personal 词表的仓库库，可重复。库 id 就是 Hindsight 里那个名字，比如 `coding-agent::my-project` |
 | `--host <name>` | 挂 hook 的宿主：`qoder` / `claude-code` / `zcode` / `pi`，可重复 |
-| `--cron-hour <n>` | 每天几点跑搬运，默认 3 |
+| `--cron-hour <n>` | 每天几点跑搬运，默认 3（或上次安装值） |
+| `--interactive` | 强制进入首次安装引导（stdin 不是终端时也可用） |
 | `--no-cron` / `--no-hooks` | 跳过对应步骤 |
 
-幂等，重复跑不会重复挂。写宿主配置前会把原文件备份成 `*.hindsight-backup`（已有备份不覆盖），再原子写入。
+幂等，重复跑不会重复挂。写宿主配置前会把原文件备份成 `*.hindsight-backup`（已有备份不覆盖），再原子写入。cron 里会自动带上 `--repo-bank` 指定的库，不会搬错库。
+
+## 更新
+
+```bash
+cd hindsight-personal-ext && ./update.sh
+```
+
+`update.sh` 做三件事：`git pull --ff-only` → 按 `~/.hindsight/personal-ext-install.json` 里的参数重跑 `install.sh` → 提示重启宿主。可重复执行。
+
+出错时会给下一步：
+
+- 目录不是 git 仓库：重新 clone；
+- 没有安装存档：先跑一次 `./install.sh`；
+- pull 失败（本地改动 / 网络 / 分叉）：先 `git status` 处理。
+
+仓库**没有版本号**，版本记录就是 git 历史。手动更新仍然是拉代码 + 重装：
+
+```bash
+cd hindsight-personal-ext
+git pull
+./install.sh
+```
+
+（有存档后不带参数即可；传参会覆盖存档里的对应项。）
+
+- **脚本会被覆盖**：`~/.hindsight/` 下的三个 python 脚本和 Pi 扩展会更新成仓库版本。
+- **hook 幂等**：已有条目会跳过，不会重复挂；如果你手改过 hook 条目本身，重装不会覆盖它——要重置就先 `./uninstall.sh` 再装。
+- **cron 幂等**：先删掉旧的 `personal-sync.py` 行再写新行，不会重复；新行会带 `--bank`。不传 `--repo-bank` 时跳过 cron，原有 cron 不动。
+- **要重启宿主**：hook 配置在宿主启动时读取，新增或改动的条目重启后生效；只更新脚本文件的话，下一次 hook 调用就用新脚本。
+- **数据不动**：personal 库、仓库库、去重状态都不迁移、不清空。
+- **缓存最多旧 24 小时**：常驻层缓存每日刷新；要立刻生效就删 `~/.hindsight/personal-principles.json`。
+
+更新后按下一节验证。
 
 ## 验证
 
@@ -97,7 +302,7 @@ python3 ~/.hindsight/personal-inject.py          # 看常驻层注入内容
 | pi | 官方插件 | ✓ | ✓ |
 | 其他官方支持的 harness | ✓ | 需要照 `scripts/setup.py` 里的格式加一个分支 | |
 
-Qoder 的 hook 协议实测与 Claude Code 一致（stdin 带 `session_id` / `transcript_path` / `cwd` / `hook_event_name` / `stop_hook_active`，transcript 是同构 JSONL），所以直接用 Claude Code 的 hook 入口。
+Qoder 的 hook 协议实测与 Claude Code 一致（stdin 带 `session_id` / `transcript_path` / `cwd` / `hook_event_name` / `stop_hook_active`，transcript 是同构 JSONL），所以直接用 Claude Code 的 hook 入口。两者配置格式略有差别：Qoder 用 `command + args`，Claude Code 用整条 `command` 字符串。
 
 ## 配置
 
@@ -125,6 +330,18 @@ Qoder 的 hook 协议实测与 Claude Code 一致（stdin 带 `session_id` / `tr
 ```
 
 清掉 cron、hook、脚本。**不删 personal 库里的数据**——那是你的记忆。
+
+## 已知限制
+
+- **personal 库需要时间积累**。刚建库时 observation 还停在事件复述阶段，要跑几天、有多条证据后 reflect 才能归纳出稳定原则。
+- **抽取由 LLM 判定，会错也会漏**。`optional` 默认 true，模型觉得不适用就不贴。
+- **personal 库比仓库库晚最多一天**。同步靠 cron，不在会话结束时触发。
+- **改词表不重标老记忆**。要重标得 reprocess 文档（成本高）。
+- **page 搜索不能按 tag 过滤**（Hindsight 服务端不支持），别设计成靠 tag 精确取全部；召回走 recall/reflect。
+- **Qoder 的 MCP 侧 workspace 是 `/`**（hook 侧 cwd 正确）。跨 bank 的 MCP 工具要靠 `HINDSIGHT_MCP_PROJECT_CWD` 修正。
+- **cron 依赖宿主系统**：macOS 上可能需要在「完全磁盘访问」里给 cron 权限；没有 crontab 就手动跑。
+- **pi 的按需层**依赖 `BeforeAgentStartUserEvent.prompt` 字段（1.7.0 有）。
+- **阈值是实测值**：0.15 来自开发机的少量 query，不是普适最优。
 
 ## 数据主权
 
