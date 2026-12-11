@@ -2,8 +2,17 @@
 # 卸载：清掉 cron、hook、脚本。**不删 personal 库里的数据**——那是你的记忆，要删自己去控制台。
 set -euo pipefail
 
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HINDSIGHT_HOME="${HINDSIGHT_HOME:-$HOME/.hindsight}"
 PYTHON="${HINDSIGHT_PYTHON:-$(command -v python3 || true)}"
+
+VER="${HPE_CLI_VERSION:-}"
+if [ -z "$VER" ] && [ -f "$HERE/package.json" ]; then
+  VER="$(sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' "$HERE/package.json" | head -1)"
+fi
+if [ "${HPE_HEADER_PRINTED:-}" != "1" ]; then
+  echo "hindsight-personal-ext v${VER:-dev}"
+fi
 
 echo "清 crontab…"
 if crontab -l >/dev/null 2>&1; then

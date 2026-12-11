@@ -18,6 +18,16 @@ import urllib.request
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parent
 
+
+def version():
+    v = os.environ.get("HPE_CLI_VERSION")
+    if v:
+        return v
+    try:
+        return json.loads((ROOT / "package.json").read_text()).get("version", "dev")
+    except Exception:
+        return "dev"
+
 API = os.environ.get("HINDSIGHT_API_URL", "http://localhost:8919").rstrip("/")
 PERSONAL_BANK = os.environ.get("HINDSIGHT_PERSONAL_BANK", "personal")
 
@@ -481,7 +491,12 @@ def main():
                     help="强制进入首次安装引导（stdin 不是终端时也可用，需喂入答案）")
     ap.add_argument("--line-mode", action="store_true",
                     help="不做终端多选，回退到逗号输入（脚本/非 TTY 用）")
+    ap.add_argument("--reuse-saved", action="store_true",
+                    help="只按上次安装参数重跑，不进入交互（update 用）")
     args = ap.parse_args()
+
+    if os.environ.get("HPE_HEADER_PRINTED") != "1":
+        print(f"hindsight-personal-ext v{version()}")
 
     unknown = [h for h in args.host if h not in KNOWN_HOSTS]
     if unknown:
@@ -495,13 +510,19 @@ def main():
     no_params = (not args.repo_bank and not args.host and args.cron_hour is None
                  and not args.no_cron and not args.no_hooks)
 
-    if args.interactive:
+    if args.reuse_saved:
+        if not saved:
+            print("没有安装存档，无法复用。先跑一次 hpe init / ./install.sh 完成首次安装。",
+                  file=sys.stderr)
+            sys.exit(2)
+        mode = "saved"
+    elif args.interactive:
         mode = "wizard"
     elif no_params:
-        if saved:
-            mode = "saved"
-        elif sys.stdin.isatty():
-            mode = "wizard"
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            mode = "wizard"  # init：终端里每次重新选择，默认值取上次存档
+        elif saved:
+            mode = "saved"   # 非 TTY：自动化场景复用存档
         else:
             print("没有安装参数，也没有上次安装记录，且当前不是交互终端。", file=sys.stderr)
             print("请显式传参，例如：", file=sys.stderr)

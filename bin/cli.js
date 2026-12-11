@@ -33,6 +33,7 @@ function runScript(script, args) {
   const r = spawnSync("bash", [path.join(ROOT, script), ...args], {
     cwd: ROOT,
     stdio: "inherit",
+    env: { ...process.env, HPE_CLI_VERSION: pkg.version, HPE_HEADER_PRINTED: "1" },
   });
   if (r.error) {
     console.error(`无法执行 ${script}：${r.error.message}`);
@@ -59,16 +60,19 @@ function main(argv) {
 
   const rest = argv.slice(1);
 
+  if (first === "init" || first === "update" || first === "uninstall") {
+    console.log(`hindsight-personal-ext v${pkg.version}`);
+  }
+
   switch (first) {
     case "init":
       return runScript("install.sh", rest);
 
     case "update": {
-      console.log(`当前 CLI 版本：${pkg.version}`);
       console.log("更新 CLI 本身：npm update -g hindsight-personal-ext（不会自动执行）");
       console.log("从 git 安装的也可重新 npm install -g <源>。");
       console.log("按上次安装参数重跑安装…\n");
-      const code = runScript("install.sh", rest);
+      const code = runScript("install.sh", ["--reuse-saved", ...rest]);
       if (code === 0) {
         console.log("\n更新完成。宿主在启动时读取 hook 配置，请重启宿主后再开新会话。");
       }
