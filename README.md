@@ -1,4 +1,4 @@
-# hindsight-personal
+# hindsight-personal-ext
 
 给 [Hindsight](https://hindsight.ai) 加一个**个人记忆**维度。
 
@@ -57,8 +57,8 @@ Hindsight 官方的 coding-agent 插件做的是**仓库记忆**——每个项�
 ## 安装
 
 ```bash
-git clone https://github.com/sunwenzhe-git/hindsight-personal
-cd hindsight-personal
+git clone https://github.com/sunwenzhe-git/hindsight-personal-ext
+cd hindsight-personal-ext
 
 ./install.sh --repo-bank coding-agent::my-project --host qoder --host zcode
 ```
