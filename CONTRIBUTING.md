@@ -29,6 +29,7 @@ GitHub Actions 在 PR 和 push 到 `main` 时跑同一条命令。检查失败�
 ## 改安装 / 更新 / 注入行为
 
 - 必须在**隔离环境**验证：假 `HOME`、stub Hindsight API、假 `crontab`。不要碰真实的 `~/.hindsight`、crontab 或宿主配置。
+- 首次引导有两套交互：TTY 下是终端多选（`↑/↓` 移动、`空格` 勾选、`a` 全选/全不选、`i` 反选、`回车` 确认、`q`/`Esc` 取消），非 TTY 或 `--line-mode` 回退逗号输入。改交互要**两条路径都验证**（TUI 用 pty 冒烟）。
 - 说明幂等性：重复安装是否会重复挂 hook / 重复写 cron；失败时留下什么。
 - 不要删除或改写用户的 personal 库数据。
 

@@ -226,11 +226,13 @@ npm install -g hindsight-personal-ext
 hpe init
 ```
 
-`hpe init` 在终端里会问三个问题（回车用默认，能探测的先探测）：
+`hpe init` 在终端里是**多选列表**（能探测的先探测成默认选中）：
 
-1. 挂哪些宿主（自动探测已装的 `qoder` / `claude-code` / `zcode` / `pi`）
-2. 给哪些仓库库加 personal 词表（自动列出已有的 `coding-agent::*`）
-3. 每天几点跑搬运（默认 3）
+1. 选要挂 hook 的宿主（自动探测已装的 `qoder` / `claude-code` / `zcode` / `pi`）
+2. 选要加 personal 词表的仓库库（自动列出已有的 `coding-agent::*`，列表可滚动）
+3. 输入每天几点跑搬运（回车默认 3）
+
+多选键位：`↑/↓` 移动、`空格` 勾选/取消、`a` 全选/全不选、`i` 反选、`回车` 确认、`q` 或 `Esc` 取消。纯标准库实现，不装任何依赖。
 
 也可以叫全名 `hindsight-personal-ext init`。安装参数、存档、引导逻辑和脚本模式完全同一套。常用命令：
 
@@ -255,13 +257,13 @@ git clone https://github.com/sunwenzhe-git/hindsight-personal-ext
 cd hindsight-personal-ext && ./install.sh
 ```
 
-首次运行同样会问三个问题。答案会存到 `~/.hindsight/personal-ext-install.json`，以后重装、更新都不用再传参数。脚本或 CI 里可以显式传参，完全不交互：
+首次运行同样是上面的终端多选。答案会存到 `~/.hindsight/personal-ext-install.json`，以后重装、更新都不用再传参数。脚本或 CI 里可以显式传参，完全不交互：
 
 ```bash
 ./install.sh --repo-bank coding-agent::my-project --host qoder --host zcode
 ```
 
-无参数、无存档、且 stdin 不是终端时，会直接报错退出（不会挂起等输入）；要在这类环境走引导，加 `--interactive` 并喂入答案。npm 模式同理：`hpe init --interactive`。
+无参数、无存档、且 stdin 不是终端时，会直接报错退出（不会挂起等输入）。这类环境要走引导，用 `--interactive --line-mode` 并喂入逗号分隔的答案；npm 模式同理：`hpe init --interactive --line-mode`。
 
 参数（两种模式通用）：
 
@@ -271,6 +273,7 @@ cd hindsight-personal-ext && ./install.sh
 | `--host <name>` | 挂 hook 的宿主：`qoder` / `claude-code` / `zcode` / `pi`，可重复 |
 | `--cron-hour <n>` | 每天几点跑搬运，默认 3（或上次安装值） |
 | `--interactive` | 强制进入首次安装引导（stdin 不是终端时也可用） |
+| `--line-mode` | 不做终端多选，回退到逗号输入（脚本/非 TTY 用） |
 | `--no-cron` / `--no-hooks` | 跳过对应步骤 |
 
 幂等，重复跑不会重复挂。写宿主配置前会把原文件备份成 `*.hindsight-backup`（已有备份不覆盖），再原子写入。cron 里会自动带上 `--repo-bank` 指定的库，不会搬错库。

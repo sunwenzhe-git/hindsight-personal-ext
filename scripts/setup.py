@@ -300,32 +300,138 @@ def _ask(prompt, default):
     return ans or default
 
 
-def interactive_wizard(saved=None):
-    """首次安装：三个问题，回车全用默认。能探测的先探测成默认值。"""
+class _Cancelled(Exception):
+    pass
+
+
+def _tui_available(line_mode):
+    return (not line_mode and sys.stdin.isatty() and sys.stdout.isatty()
+            and bool(os.environ.get("TERM")))
+
+
+def _curses_multiselect(title, items, preselected):
+    """终端多选：↑/↓ 移动、空格勾选、a 全选/全不选、i 反选、回车确认、q 取消。
+
+    纯标准库（curses），不引入任何 pip 依赖。返回按列表顺序排列的选中项；
+    取消返回 None；curses 不可用返回 "fallback"。
+    """
+    import curses
+
+    chosen = set(preselected) & set(items)
+    state = {"cursor": 0, "offset": 0}
+
+    def loop(stdscr):
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        stdscr.keypad(True)
+        while True:
+            stdscr.erase()
+            h, w = stdscr.getmaxyx()
+            rows = max(1, h - 4)
+            cur = state["cursor"]
+            if cur < state["offset"]:
+                state["offset"] = cur
+            elif cur >= state["offset"] + rows:
+                state["offset"] = cur - rows + 1
+            off = state["offset"]
+
+            stdscr.addnstr(0, 0, title, max(1, w - 1), curses.A_BOLD)
+            stdscr.addnstr(
+                1, 0,
+                "↑/↓ 移动 · 空格 勾选 · a 全选/全不选 · i 反选 · 回车 确认 · q 取消",
+                max(1, w - 1), curses.A_DIM)
+            for i in range(min(rows, len(items) - off)):
+                idx = off + i
+                mark = "[x]" if items[idx] in chosen else "[ ]"
+                attr = curses.A_REVERSE if idx == cur else curses.A_NORMAL
+                stdscr.addnstr(2 + i, 0, f"{mark} {items[idx]}", max(1, w - 1), attr)
+            stdscr.addnstr(h - 1, 0, f"已选 {len(chosen)}/{len(items)} 项", max(1, w - 1))
+            stdscr.refresh()
+
+            ch = stdscr.getch()
+            if ch in (curses.KEY_UP, ord("k")):
+                state["cursor"] = (cur - 1) % len(items)
+            elif ch in (curses.KEY_DOWN, ord("j")):
+                state["cursor"] = (cur + 1) % len(items)
+            elif ch == curses.KEY_PPAGE:
+                state["cursor"] = max(0, cur - rows)
+            elif ch == curses.KEY_NPAGE:
+                state["cursor"] = min(len(items) - 1, cur + rows)
+            elif ch == ord(" "):
+                item = items[cur]
+                if item in chosen:
+                    chosen.discard(item)
+                else:
+                    chosen.add(item)
+            elif ch == ord("a"):
+                if len(chosen) == len(items):
+                    chosen.clear()
+                else:
+                    chosen.update(items)
+            elif ch == ord("i"):
+                chosen.symmetric_difference_update(items)
+            elif ch in (10, 13, curses.KEY_ENTER):
+                return [x for x in items if x in chosen]
+            elif ch in (ord("q"), 27):
+                raise _Cancelled()
+
+    try:
+        return curses.wrapper(loop)
+    except _Cancelled:
+        return None
+    except Exception as e:
+        print(f"  （终端多选不可用：{e}，回退到逗号输入）", file=sys.stderr)
+        return "fallback"
+
+
+def _multiselect(title, items, preselected, line_prompt, line_default, line_mode):
+    """TTY 且未强制 line_mode 时用终端多选，否则回退逗号输入。"""
+    if line_mode or not _tui_available(line_mode) or not items:
+        return _split_csv(_ask(line_prompt, line_default))
+    result = _curses_multiselect(title, items, preselected)
+    if result == "fallback":
+        return _split_csv(_ask(line_prompt, line_default))
+    return result
+
+
+def interactive_wizard(saved=None, line_mode=False):
+    """首次安装：宿主多选 → 仓库库多选 → cron 小时。回车全用默认。"""
     saved = saved or {}
-    print("首次安装：三个问题，回车用默认值。\n")
+    print("首次安装：方向键移动，空格勾选，回车确认；也可以直接回车用默认值。\n")
 
     detected = detect_hosts()
-    default_hosts = saved.get("hosts") or detected
-    hosts_raw = _ask(
+    default_hosts = [h for h in (saved.get("hosts") or detected) if h in KNOWN_HOSTS]
+    hosts = _multiselect(
+        "选择要挂 hook 的宿主",
+        list(KNOWN_HOSTS), default_hosts,
         f"要挂哪些宿主？逗号分隔（{'/'.join(KNOWN_HOSTS)}）"
         f"[{','.join(default_hosts) or '无'}]: ",
-        ",".join(default_hosts))
-    hosts = _split_csv(hosts_raw)
+        ",".join(default_hosts), line_mode)
+    if hosts is None:
+        print("已取消安装。", file=sys.stderr)
+        sys.exit(2)
     unknown = [h for h in hosts if h not in KNOWN_HOSTS]
     if unknown:
         print(f"  忽略未知宿主：{', '.join(unknown)}", file=sys.stderr)
     hosts = [h for h in hosts if h in KNOWN_HOSTS]
+    print(f"  宿主：{', '.join(hosts) or '无'}")
 
     try:
         banks = bank_ids()
     except Exception:
         banks = []
     default_banks = saved.get("repo_banks") or [b for b in banks if b.startswith("coding-agent::")]
-    banks_raw = _ask(
+    repo_banks = _multiselect(
+        "选择要加 personal 词表的仓库库（列表可滚动）",
+        banks, default_banks,
         f"要加 personal 词表的仓库库？逗号分隔（回车={','.join(default_banks) or '跳过'}）: ",
-        ",".join(default_banks))
-    repo_banks = _split_csv(banks_raw)
+        ",".join(default_banks), line_mode)
+    if repo_banks is None:
+        print("已取消安装。", file=sys.stderr)
+        sys.exit(2)
+    print(f"  仓库库：{', '.join(repo_banks) or '无'}")
 
     default_hour = saved.get("cron_hour", 3)
     hour_raw = _ask(f"每天几点跑搬运？0-23（回车={default_hour}）: ", str(default_hour))
@@ -352,6 +458,8 @@ def main():
     ap.add_argument("--no-hooks", action="store_true")
     ap.add_argument("--interactive", action="store_true",
                     help="强制进入首次安装引导（stdin 不是终端时也可用，需喂入答案）")
+    ap.add_argument("--line-mode", action="store_true",
+                    help="不做终端多选，回退到逗号输入（脚本/非 TTY 用）")
     args = ap.parse_args()
 
     unknown = [h for h in args.host if h not in KNOWN_HOSTS]
@@ -388,7 +496,7 @@ def main():
     print(f"Hindsight API 可达：{API}\n")
 
     if mode == "wizard":
-        repo_banks, hosts, hour = interactive_wizard(saved)
+        repo_banks, hosts, hour = interactive_wizard(saved, line_mode=args.line_mode)
     elif mode == "saved":
         repo_banks = saved.get("repo_banks") or []
         hosts = [h for h in (saved.get("hosts") or []) if h in KNOWN_HOSTS]
