@@ -300,6 +300,33 @@ def _ask(prompt, default):
     return ans or default
 
 
+def _flush_input():
+    """清掉 TUI 确认后可能残留的换行/按键，避免它把下一问直接吞成默认值。"""
+    try:
+        import termios
+        if sys.stdin.isatty():
+            termios.tcflush(sys.stdin, termios.TCIFLUSH)
+    except Exception:
+        pass
+
+
+def _ask_hour(default):
+    """cron 小时：空回车取默认；非数字或越界重新问，绝不静默改成 3。"""
+    _flush_input()
+    for _ in range(3):
+        raw = _ask(f"每天几点跑搬运？0-23（回车={default}）: ", str(default))
+        try:
+            hour = int(raw)
+        except ValueError:
+            print(f"  不是数字：{raw!r}，请重新输入。", file=sys.stderr)
+            continue
+        if 0 <= hour <= 23:
+            return hour
+        print(f"  小时必须在 0-23：{hour}", file=sys.stderr)
+    print("  多次输入无效，安装取消。", file=sys.stderr)
+    sys.exit(2)
+
+
 class _Cancelled(Exception):
     pass
 
@@ -434,14 +461,8 @@ def interactive_wizard(saved=None, line_mode=False):
     print(f"  仓库库：{', '.join(repo_banks) or '无'}")
 
     default_hour = saved.get("cron_hour", 3)
-    hour_raw = _ask(f"每天几点跑搬运？0-23（回车={default_hour}）: ", str(default_hour))
-    try:
-        hour = int(hour_raw)
-    except ValueError:
-        hour = 3
-    if not 0 <= hour <= 23:
-        print("  小时不在 0-23，改用 3。", file=sys.stderr)
-        hour = 3
+    hour = _ask_hour(default_hour)
+    print(f"  cron 小时：{hour} 点")
     return repo_banks, hosts, hour
 
 
@@ -465,6 +486,9 @@ def main():
     unknown = [h for h in args.host if h not in KNOWN_HOSTS]
     if unknown:
         print(f"未知宿主：{', '.join(unknown)}；支持：{', '.join(KNOWN_HOSTS)}", file=sys.stderr)
+        sys.exit(2)
+    if args.cron_hour is not None and not 0 <= args.cron_hour <= 23:
+        print(f"--cron-hour 必须在 0-23：{args.cron_hour}", file=sys.stderr)
         sys.exit(2)
 
     saved = load_install_config(args.hindsight_home)
@@ -504,6 +528,7 @@ def main():
         if not isinstance(hour, int) or not 0 <= hour <= 23:
             hour = 3
         print(f"使用上次安装参数：仓库库={repo_banks or '无'}，宿主={hosts or '无'}，cron={hour} 点\n")
+        print("要改 cron 小时：加 --cron-hour <0-23>，或用 --interactive 重新选择。\n")
     else:
         repo_banks, hosts = args.repo_bank, args.host
         hour = 3 if args.cron_hour is None else args.cron_hour
@@ -518,7 +543,7 @@ def main():
             print("未指定的参数沿用上次安装值。")
 
     if not 0 <= hour <= 23:
-        print(f"cron 小时 {hour} 不在 0-23，改用 3。", file=sys.stderr)
+        print(f"存档里的 cron 小时 {hour} 不在 0-23，改用 3。", file=sys.stderr)
         hour = 3
 
     print(f"[1] personal 库")
