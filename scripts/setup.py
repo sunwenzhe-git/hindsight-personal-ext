@@ -2,12 +2,13 @@
 """安装逻辑：建 personal 库、给仓库库加词表、挂 hook、写 cron。幂等，可重复跑。
 
 由 install.sh 调用，也可以单独跑：
-    python3 scripts/setup.py --repo-bank coding-agent::atlas --host qoder --host zcode
+    python3 scripts/setup.py --repo-bank coding-agent::my-project --host qoder --host zcode
 """
 import argparse
 import json
 import os
 import pathlib
+import shlex
 import subprocess
 import sys
 import urllib.parse
@@ -69,16 +70,49 @@ def add_labels_to_repo_bank(bank):
 
 # ---------------------------------------------------------------- hooks
 
+def _backup(path):
+    """首次改写前留一份原文件；重复跑不覆盖已有备份。"""
+    if path.exists():
+        bak = path.with_name(path.name + ".hindsight-backup")
+        if not bak.exists():
+            bak.write_bytes(path.read_bytes())
+
+
+def _read_json(path):
+    """读宿主配置。不存在返回 {}；存在但解析失败返回 None（调用方跳过，别写坏它）。"""
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError) as e:
+        print(f"  {path} 不是合法 JSON（{e}），跳过。请先手动修好这个文件。", file=sys.stderr)
+        return None
+
+
+def _write_json(path, s):
+    """先备份，再临时文件 + rename，避免中断把宿主全局配置写坏。"""
+    _backup(path)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(s, ensure_ascii=False, indent=2))
+    os.replace(tmp, path)
+
+
 def _has_script(groups, name):
-    return any(name in json.dumps(h.get("args", [])) for g in groups for h in g.get("hooks", []))
+    return any(name in json.dumps(g, ensure_ascii=False) for g in groups)
 
 
-def _claude_style(path, python_bin, home):
-    """Qoder / Claude Code：hooks.<Event>[].hooks[]，type=command，timeout 秒。"""
+def _claude_style(path, python_bin, home, use_args=True):
+    """Qoder / Claude Code：hooks.<Event>[].hooks[]，timeout 秒。
+
+    Qoder 用 exec 形式（command + args）；Claude Code 的 command 是整条命令字符串
+    （官方 installer 的 cmdHook 就是这么写的，args 不是它的字段）。
+    """
     if not path.parent.exists():
         print(f"  {path} 的宿主目录不存在，跳过", file=sys.stderr)
         return
-    s = json.loads(path.read_text()) if path.exists() else {}
+    s = _read_json(path)
+    if s is None:
+        return
     h = s.setdefault("hooks", {})
     for event, script, args, timeout in (
         ("SessionStart", "personal-inject.py", ["SessionStart"], 60),
@@ -88,10 +122,17 @@ def _claude_style(path, python_bin, home):
         if _has_script(groups, script):
             print(f"  {path.name} {event} 已有 {script}，跳过")
             continue
-        groups.append({"hooks": [{"type": "command", "command": python_bin,
-                                  "args": [str(home / script)] + args, "timeout": timeout}]})
+        script_path = str(home / script)
+        if use_args:
+            entry = {"type": "command", "command": python_bin,
+                     "args": [script_path] + args, "timeout": timeout}
+        else:
+            entry = {"type": "command",
+                     "command": " ".join(shlex.quote(x) for x in [python_bin, script_path] + args),
+                     "timeout": timeout}
+        groups.append({"hooks": [entry]})
         print(f"  {path.name} {event} ← {script}")
-    path.write_text(json.dumps(s, ensure_ascii=False, indent=2))
+    _write_json(path, s)
 
 
 def _zcode_style(path, python_bin, home):
@@ -99,7 +140,9 @@ def _zcode_style(path, python_bin, home):
     if not path.parent.exists():
         print(f"  {path} 的宿主目录不存在，跳过", file=sys.stderr)
         return
-    s = json.loads(path.read_text()) if path.exists() else {}
+    s = _read_json(path)
+    if s is None:
+        return
     hooks = s.setdefault("hooks", {})
     hooks["enabled"] = True
     hooks.setdefault("maxOutputBytes", 32768)
@@ -112,12 +155,11 @@ def _zcode_style(path, python_bin, home):
         if _has_script(groups, script):
             print(f"  zcode {event} 已有 {script}，跳过")
             continue
-        if not groups:
-            groups.append({"hooks": []})
-        groups[0]["hooks"].append({"type": "process", "command": python_bin,
-                                   "args": [str(home / script)] + args, "timeoutMs": timeout})
+        # 单独成组，别塞进用户已有的 matcher 组里。
+        groups.append({"hooks": [{"type": "process", "command": python_bin,
+                                  "args": [str(home / script)] + args, "timeoutMs": timeout}]})
         print(f"  zcode {event} ← {script}")
-    path.write_text(json.dumps(s, ensure_ascii=False, indent=2))
+    _write_json(path, s)
 
 
 def _pi_style(path, python_bin, home):
@@ -125,30 +167,34 @@ def _pi_style(path, python_bin, home):
     if not path.parent.exists():
         print(f"  {path} 的宿主目录不存在，跳过", file=sys.stderr)
         return
-    s = json.loads(path.read_text()) if path.exists() else {}
+    s = _read_json(path)
+    if s is None:
+        return
     ext = s.setdefault("extensions", [])
     target = str(home / "pi" / "personal-memory.ts")
     if target in ext:
         print("  pi 扩展已注册，跳过")
         return
     ext.append(target)
-    path.write_text(json.dumps(s, ensure_ascii=False, indent=2))
+    _write_json(path, s)
     print(f"  pi extensions ← {target}")
+
+
+KNOWN_HOSTS = ("qoder", "claude-code", "zcode", "pi")
 
 
 def install_hooks(hosts, python_bin, home):
     home = pathlib.Path(home)
     (home / "pi").mkdir(parents=True, exist_ok=True)
     dispatch = {
-        "qoder": (pathlib.Path.home() / ".qoder-cn" / "settings.json", _claude_style),
-        "claude-code": (pathlib.Path.home() / ".claude" / "settings.json", _claude_style),
+        "qoder": (pathlib.Path.home() / ".qoder-cn" / "settings.json",
+                  lambda p, py, h: _claude_style(p, py, h, use_args=True)),
+        "claude-code": (pathlib.Path.home() / ".claude" / "settings.json",
+                        lambda p, py, h: _claude_style(p, py, h, use_args=False)),
         "zcode": (pathlib.Path.home() / ".zcode" / "cli" / "config.json", _zcode_style),
         "pi": (pathlib.Path.home() / ".pi" / "agent" / "settings.json", _pi_style),
     }
     for host in hosts:
-        if host not in dispatch:
-            print(f"  未知宿主 {host}，跳过", file=sys.stderr)
-            continue
         path, fn = dispatch[host]
         print(f"[{host}] {path}")
         fn(path, python_bin, home)
@@ -156,9 +202,16 @@ def install_hooks(hosts, python_bin, home):
 
 # ---------------------------------------------------------------- cron
 
-def install_cron(python_bin, home, hour):
-    line = (f"{hour} * * * {python_bin} {pathlib.Path(home) / 'personal-sync.py'} --apply "
-            f">> {pathlib.Path(home) / 'personal-sync.log'} 2>&1")
+def install_cron(python_bin, home, hour, banks):
+    if not banks:
+        print("  没有指定仓库库（--repo-bank 或 HINDSIGHT_REPO_BANKS），跳过 cron——"
+              "否则每天不知道搬哪个库", file=sys.stderr)
+        return
+    sync = pathlib.Path(home) / "personal-sync.py"
+    log = pathlib.Path(home) / "personal-sync.log"
+    bank_args = " ".join(f"--bank {shlex.quote(b)}" for b in banks)
+    line = (f"0 {hour} * * * {shlex.quote(python_bin)} {shlex.quote(str(sync))} "
+            f"--apply {bank_args} >> {shlex.quote(str(log))} 2>&1")
     try:
         cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True).stdout
     except FileNotFoundError:
@@ -166,8 +219,12 @@ def install_cron(python_bin, home, hour):
         return
     kept = [l for l in cur.splitlines() if "personal-sync.py" not in l]
     kept.append(line)
-    subprocess.run(["crontab", "-"], input="\n".join(kept) + "\n", text=True, check=True)
-    print(f"  crontab 已写：每天 {hour}:00 跑 personal-sync.py")
+    try:
+        subprocess.run(["crontab", "-"], input="\n".join(kept) + "\n", text=True, check=True)
+    except subprocess.CalledProcessError as e:
+        print(f"  写 crontab 失败（{e}）。手动把这行加进 crontab -e：\n    {line}", file=sys.stderr)
+        return
+    print(f"  crontab 已写：每天 {hour}:00 跑 personal-sync.py（库：{', '.join(banks)}）")
 
 
 # ---------------------------------------------------------------- main
@@ -182,6 +239,11 @@ def main():
     ap.add_argument("--no-cron", action="store_true")
     ap.add_argument("--no-hooks", action="store_true")
     args = ap.parse_args()
+
+    unknown = [h for h in args.host if h not in KNOWN_HOSTS]
+    if unknown:
+        print(f"未知宿主：{', '.join(unknown)}；支持：{', '.join(KNOWN_HOSTS)}", file=sys.stderr)
+        sys.exit(2)
 
     try:
         api("GET", "/health", timeout=10)
@@ -208,7 +270,9 @@ def main():
 
     if not args.no_cron:
         print(f"\n[4] 定时搬运")
-        install_cron(args.python, args.hindsight_home, args.cron_hour)
+        env_banks = [b.strip() for b in os.environ.get("HINDSIGHT_REPO_BANKS", "").split(",")
+                     if b.strip()]
+        install_cron(args.python, args.hindsight_home, args.cron_hour, args.repo_bank or env_banks)
     else:
         print("\n[4] --no-cron，跳过定时任务")
 

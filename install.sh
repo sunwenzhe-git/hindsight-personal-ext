@@ -2,7 +2,7 @@
 # 安装入口：复制脚本到 ~/.hindsight/，然后调 scripts/setup.py 建库、挂 hook、写 cron。
 #
 # 用法：
-#   ./install.sh --repo-bank coding-agent::atlas --host qoder --host zcode
+#   ./install.sh --repo-bank coding-agent::my-project --host qoder --host zcode
 #
 # 参数全部透传给 setup.py，见 `python3 scripts/setup.py --help`。
 set -euo pipefail

@@ -6,14 +6,17 @@
 # 1. Hindsight API 活着吗
 curl -s http://localhost:8919/health
 
-# 2. personal 库存在吗、有多少记忆
-curl -s "http://localhost:8919/v1/default/banks/personal" | python3 -m json.tool | head -20
+# 2. personal 库存在吗、有哪些库（GET /banks/{id} 是 405，要从列表里找）
+curl -s "http://localhost:8919/v1/default/banks" | python3 -c "
+import json,sys
+d = json.load(sys.stdin); banks = d if isinstance(d, list) else d.get('banks', [])
+print([b.get('bank_id') for b in banks])"
 
 # 3. 仓库库贴上 personal 标签了吗
-curl -s "http://localhost:8919/v1/default/banks/coding-agent%3A%3Aatlas/tags" | python3 -m json.tool
+curl -s "http://localhost:8919/v1/default/banks/coding-agent%3A%3Amy-project/tags" | python3 -m json.tool
 
-# 4. 搬运要搬什么（dry-run）
-python3 ~/.hindsight/personal-sync.py
+# 4. 搬运要搬什么（dry-run；库名换成你的）
+python3 ~/.hindsight/personal-sync.py --bank coding-agent::my-project
 
 # 5. 常驻层注入什么
 python3 ~/.hindsight/personal-inject.py
@@ -29,11 +32,11 @@ python3 ~/.hindsight/personal-inject.py
 
 ```bash
 # 确认仓库库配了 personal 组
-curl -s "http://localhost:8919/v1/default/banks/coding-agent%3A%3Aatlas/config" \
+curl -s "http://localhost:8919/v1/default/banks/coding-agent%3A%3Amy-project/config" \
   | python3 -c "import json,sys; print([g['key'] for g in json.load(sys.stdin)['config'].get('entity_labels',[])])"
 ```
 
-没有就重跑 `./install.sh --repo-bank coding-agent::atlas`。已有的老记忆不会被重标（要重标得 reprocess 文档，成本高）。
+没有就重跑 `./install.sh --repo-bank coding-agent::my-project`。已有的老记忆不会被重标（要重标得 reprocess 文档，成本高）。
 
 ## cron 没跑
 
@@ -47,7 +50,7 @@ tail -20 ~/.hindsight/personal-sync.log  # 有日志吗
 **没日志**：cron 可能没权限（macOS 的完全磁盘访问）。手动跑一次确认脚本本身没问题：
 
 ```bash
-python3 ~/.hindsight/personal-sync.py --apply
+python3 ~/.hindsight/personal-sync.py --bank coding-agent::my-project --apply
 ```
 
 **有日志但报连接被拒**：Hindsight API 当时挂了。keeper/守护进程拉起来之后下次就好。

@@ -13,7 +13,7 @@ retain_mission 重新抽取，负责「抽准、抽细」。搬运的是 chunk �
 环境变量:
     HINDSIGHT_API_URL        默认 http://localhost:8919
     HINDSIGHT_PERSONAL_BANK  默认 personal
-    HINDSIGHT_REPO_BANKS     逗号分隔的仓库库 id；不设则用 --bank 或默认 atlas
+    HINDSIGHT_REPO_BANKS     逗号分隔的仓库库 id；不设则必须用 --bank 指定
     HINDSIGHT_STATE_FILE     去重状态文件路径
 """
 import argparse
@@ -32,8 +32,7 @@ STATE_PATH = pathlib.Path(os.environ.get(
 PERSONAL_VALUES = ["纠正", "拍板", "偏好", "表态", "新事实", "踩坑", "差值"]
 PERSONAL_TAGS = [f"personal:{v}" for v in PERSONAL_VALUES]
 
-DEFAULT_BANKS = [b.strip() for b in os.environ.get("HINDSIGHT_REPO_BANKS", "").split(",") if b.strip()] \
-    or ["coding-agent::atlas"]
+DEFAULT_BANKS = [b.strip() for b in os.environ.get("HINDSIGHT_REPO_BANKS", "").split(",") if b.strip()]
 
 
 def api_get(path, params=None):
@@ -92,6 +91,10 @@ def main():
     ap.add_argument("--bank", action="append", help="仓库库 id，可重复")
     args = ap.parse_args()
     banks = args.bank or DEFAULT_BANKS
+    if not banks:
+        print("没有指定仓库库。用 --bank <id>（可重复）或设 HINDSIGHT_REPO_BANKS=id1,id2。",
+              file=sys.stderr)
+        sys.exit(2)
 
     state = load_state()
     planned, skipped = [], 0

@@ -13,35 +13,49 @@ fi
 echo "清宿主 hook…"
 if [ -n "$PYTHON" ]; then
   "$PYTHON" - <<'PY'
-import json, pathlib
+import json, os, pathlib, sys
 
 def strip(path, needles):
     if not path.exists():
         return
-    s = json.loads(path.read_text())
+    try:
+        s = json.loads(path.read_text())
+    except Exception as e:
+        print(f"  {path} 无法解析（{e}），跳过", file=sys.stderr)
+        return
     changed = False
+
+    def hit(obj):
+        blob = json.dumps(obj, ensure_ascii=False)
+        return any(n in blob for n in needles)
 
     def prune(groups):
         nonlocal changed
-        for g in groups:
-            before = len(g.get("hooks", []))
-            g["hooks"] = [h for h in g.get("hooks", [])
-                          if not any(n in json.dumps(h.get("args", [])) for n in needles)]
-            changed |= len(g["hooks"]) != before
+        if not isinstance(groups, list):
+            return
+        before = len(groups)
+        groups[:] = [g for g in groups if not hit(g)]
+        changed |= len(groups) != before
 
     hooks = s.get("hooks")
     if isinstance(hooks, dict):
         for ev in ("SessionStart", "UserPromptSubmit"):
-            prune(hooks.get(ev, []))
+            prune(hooks.get(ev))
         for ev in (hooks.get("events") or {}).values():
             prune(ev)
     ext = s.get("extensions")
     if isinstance(ext, list):
-        kept = [e for e in ext if "personal-memory.ts" not in str(e)]
+        kept = [e for e in ext if not hit(e)]
         changed |= len(kept) != len(ext)
         s["extensions"] = kept
     if changed:
-        path.write_text(json.dumps(s, ensure_ascii=False, indent=2))
+        # 先备份，再原子写入，别把宿主全局配置写坏。
+        bak = path.with_name(path.name + ".hindsight-backup")
+        if not bak.exists():
+            bak.write_bytes(path.read_bytes())
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(s, ensure_ascii=False, indent=2))
+        os.replace(tmp, path)
         print(f"  已清 {path}")
 
 home = pathlib.Path.home()
