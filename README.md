@@ -234,6 +234,8 @@ hpe init
 
 多选键位：`↑/↓` 移动、`空格` 勾选/取消、`a` 全选/全不选、`i` 反选、`回车` 确认、`q` 或 `Esc` 取消。纯标准库实现，不装任何依赖。
 
+每次 `init` 都会重新进入选择；默认勾选 = 上次存档（没有存档则自动探测），所以**一路回车就是保持原装**。要改哪项就改哪项。`init` / `update` / `uninstall` 开头都会打印 `hindsight-personal-ext vX.Y.Z`。
+
 也可以叫全名 `hindsight-personal-ext init`。安装参数、存档、引导逻辑和脚本模式完全同一套。常用命令：
 
 ```bash
@@ -257,7 +259,7 @@ git clone https://github.com/sunwenzhe-git/hindsight-personal-ext
 cd hindsight-personal-ext && ./install.sh
 ```
 
-首次运行同样是上面的终端多选。答案会存到 `~/.hindsight/personal-ext-install.json`，以后重装、更新都不用再传参数。脚本或 CI 里可以显式传参，完全不交互：
+首次运行同样是上面的终端多选。答案会存到 `~/.hindsight/personal-ext-install.json`：以后 `hpe init` / `./install.sh` 会重新进入选择（默认值沿用存档，回车即保持原装）；`hpe update` / `./update.sh` 直接复用存档、不提问。脚本或 CI 里可以显式传参，完全不交互：
 
 ```bash
 ./install.sh --repo-bank coding-agent::my-project --host qoder --host zcode
@@ -286,7 +288,7 @@ npm 全局模式：
 hpe update
 ```
 
-它会先打印当前 CLI 版本，并提示用 `npm update -g hindsight-personal-ext`（或重新 `npm install -g <源>`）更新 CLI 本身——**不会自动执行**；然后按 `~/.hindsight/personal-ext-install.json` 里的参数重跑安装并提示重启宿主。
+命令开头会打印 `hindsight-personal-ext vX.Y.Z`，并提示用 `npm update -g hindsight-personal-ext`（或重新 `npm install -g <源>`）更新 CLI 本身——**不会自动执行**；然后按 `~/.hindsight/personal-ext-install.json` 里的参数重跑安装并提示重启宿主。`update` **不会重新提问**。
 
 git clone 模式：
 
