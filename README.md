@@ -222,7 +222,7 @@ Hindsight（自托管：API 8919 + 控制台 18919 + Postgres/pgvector）
 ### 方式一：npm 全局（推荐）
 
 ```bash
-npm install -g git+https://github.com/sunwenzhe-git/hindsight-personal-ext
+npm install -g hindsight-personal-ext
 hpe init
 ```
 
@@ -241,10 +241,11 @@ hpe --version
 hpe --help
 ```
 
-包**没有发布到 npm registry**；从 git 地址或本地路径安装。本地开发：
+包已发布到 npm registry（`hindsight-personal-ext`）；也可以从 git 地址或本地路径安装：
 
 ```bash
-npm install -g /path/to/hindsight-personal-ext
+npm install -g git+https://github.com/sunwenzhe-git/hindsight-personal-ext
+npm install -g /path/to/hindsight-personal-ext   # 本地开发
 ```
 
 ### 方式二：git clone（脚本模式）

@@ -2,7 +2,27 @@
   "name": "hindsight-personal-ext",
   "version": "0.1.0",
   "description": "Personal memory layer for Hindsight: preferences and corrections that follow you across projects and agents.",
+  "keywords": [
+    "hindsight",
+    "personal-memory",
+    "memory",
+    "ai-agents",
+    "coding-agent",
+    "claude-code",
+    "qoder",
+    "zcode",
+    "pi"
+  ],
+  "homepage": "https://github.com/sunwenzhe-git/hindsight-personal-ext#readme",
+  "bugs": {
+    "url": "https://github.com/sunwenzhe-git/hindsight-personal-ext/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sunwenzhe-git/hindsight-personal-ext.git"
+  },
   "license": "Apache-2.0",
+  "author": "hindsight-personal-ext contributors",
   "bin": {
     "hindsight-personal-ext": "bin/cli.js",
     "hpe": "bin/cli.js"
@@ -20,6 +40,5 @@
   ],
   "engines": {
     "node": ">=18"
-  },
-  "private": true
+  }
 }
