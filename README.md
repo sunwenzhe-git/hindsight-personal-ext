@@ -390,6 +390,16 @@ Qoder 的 hook 协议实测与 Claude Code 一致（stdin 带 `session_id` / `tr
 - [ARCHITECTURE.md](docs/ARCHITECTURE.md) — 设计取舍、阈值怎么定的、踩过什么坑
 - [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) — API 挂了、cron 没跑、召回不准怎么查
 
+## 贡献 / PR
+
+见 [CONTRIBUTING.md](CONTRIBUTING.md)。本地门槛检查与 GitHub Actions 是同一条入口：
+
+```bash
+bash tests/check.sh
+```
+
+仓库没有启用分支保护（与 atlas 现状一致）；PR 模板在 `.github/PULL_REQUEST_TEMPLATE.md`。
+
 ## License
 
 Apache-2.0
