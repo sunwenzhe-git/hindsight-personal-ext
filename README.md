@@ -129,6 +129,7 @@ Hindsight 的 bank 之间**完全隔离**。混在一个库里，就做不到「
 | 组件 | 文件 | 职责 | 触发方式 |
 |---|---|---|---|
 | 安装器 | `install.sh` + `scripts/setup.py` | 建/更新 personal 库、给仓库库加词表、挂 hook、写 cron；幂等、可回滚 | 手动执行 |
+| npm CLI | `bin/cli.js` | 薄封装 `init` / `update` / `uninstall`，透传参数与退出码 | `hpe …` |
 | 搬运 | `scripts/personal-sync.py` | 从仓库库捞出带 `personal:*` 标签的记忆，取 chunk 原文，写进 personal 库重抽；状态去重 | cron 每天一次 / 手动 |
 | 常驻注入 | `scripts/personal-inject.py` | 会话开场调 `reflect` 归纳通用原则，结果缓存 24 小时；失败降级 | SessionStart hook |
 | 按需注入 | `scripts/personal-recall.py` | 每次提问调 `recall`，按 `scores.final` 阈值过滤后注入 | UserPromptSubmit hook |
@@ -186,6 +187,7 @@ Hindsight（自托管：API 8919 + 控制台 18919 + Postgres/pgvector）
 ```
 
 - 常驻进程只有 Hindsight 自己的；本仓库靠 cron + hook 触发，进程启动即结束。
+- npm 全局安装只是把同一份脚本放进 `node_modules` 并由 `hpe` 调起，行为与 git clone 模式一致。
 - 数据流单向：官方插件写回仓库库 → cron 搬进 personal 库 → hook 在开场/提问时注入。
 - 宿主配置由安装器改写；写之前备份为 `*.hindsight-backup`，再原子写入。
 
@@ -215,26 +217,52 @@ Hindsight（自托管：API 8919 + 控制台 18919 + Postgres/pgvector）
 
 ## 安装
 
+两种方式，二选一。都要求 Hindsight 已经在跑；都需要 `bash`（macOS / Linux / WSL）。
+
+### 方式一：npm 全局（推荐）
+
 ```bash
-git clone https://github.com/sunwenzhe-git/hindsight-personal-ext
-cd hindsight-personal-ext && ./install.sh
+npm install -g git+https://github.com/sunwenzhe-git/hindsight-personal-ext
+hpe init
 ```
 
-首次运行会问三个问题（回车全用默认，能探测的先探测）：
+`hpe init` 在终端里会问三个问题（回车用默认，能探测的先探测）：
 
 1. 挂哪些宿主（自动探测已装的 `qoder` / `claude-code` / `zcode` / `pi`）
 2. 给哪些仓库库加 personal 词表（自动列出已有的 `coding-agent::*`）
 3. 每天几点跑搬运（默认 3）
 
-答案会存到 `~/.hindsight/personal-ext-install.json`，以后重装、更新都不用再传参数。脚本或 CI 里可以显式传参，完全不交互：
+也可以叫全名 `hindsight-personal-ext init`。安装参数、存档、引导逻辑和脚本模式完全同一套。常用命令：
+
+```bash
+hpe update       # 按上次安装参数重装；提示用 npm 更新 CLI 本身
+hpe uninstall    # 清理 hook / cron / 脚本，不删 personal 库
+hpe --version
+hpe --help
+```
+
+包**没有发布到 npm registry**；从 git 地址或本地路径安装。本地开发：
+
+```bash
+npm install -g /path/to/hindsight-personal-ext
+```
+
+### 方式二：git clone（脚本模式）
+
+```bash
+git clone https://github.com/sunwenzhe-git/hindsight-personal-ext
+cd hindsight-personal-ext && ./install.sh
+```
+
+首次运行同样会问三个问题。答案会存到 `~/.hindsight/personal-ext-install.json`，以后重装、更新都不用再传参数。脚本或 CI 里可以显式传参，完全不交互：
 
 ```bash
 ./install.sh --repo-bank coding-agent::my-project --host qoder --host zcode
 ```
 
-无参数、无存档、且 stdin 不是终端时，会直接报错退出（不会挂起等输入）；要在这类环境走引导，加 `--interactive` 并喂入答案。
+无参数、无存档、且 stdin 不是终端时，会直接报错退出（不会挂起等输入）；要在这类环境走引导，加 `--interactive` 并喂入答案。npm 模式同理：`hpe init --interactive`。
 
-参数：
+参数（两种模式通用）：
 
 | 参数 | 说明 |
 |---|---|
@@ -248,19 +276,29 @@ cd hindsight-personal-ext && ./install.sh
 
 ## 更新
 
+npm 全局模式：
+
+```bash
+hpe update
+```
+
+它会先打印当前 CLI 版本，并提示用 `npm update -g hindsight-personal-ext`（或重新 `npm install -g <源>`）更新 CLI 本身——**不会自动执行**；然后按 `~/.hindsight/personal-ext-install.json` 里的参数重跑安装并提示重启宿主。
+
+git clone 模式：
+
 ```bash
 cd hindsight-personal-ext && ./update.sh
 ```
 
-`update.sh` 做三件事：`git pull --ff-only` → 按 `~/.hindsight/personal-ext-install.json` 里的参数重跑 `install.sh` → 提示重启宿主。可重复执行。
+`update.sh` 做三件事：`git pull --ff-only` → 按安装存档重跑 `install.sh` → 提示重启宿主。可重复执行。
 
 出错时会给下一步：
 
-- 目录不是 git 仓库：重新 clone；
-- 没有安装存档：先跑一次 `./install.sh`；
+- 目录不是 git 仓库：重新 clone（npm 模式用 `hpe update`，不走 git pull）；
+- 没有安装存档：先跑一次 `./install.sh` 或 `hpe init`；
 - pull 失败（本地改动 / 网络 / 分叉）：先 `git status` 处理。
 
-仓库**没有版本号**，版本记录就是 git 历史。手动更新仍然是拉代码 + 重装：
+版本：npm 包版本见 `package.json`（从 `0.1.0` 起）；git clone 模式以 git 历史为准。手动更新仍然是拉代码 + 重装：
 
 ```bash
 cd hindsight-personal-ext

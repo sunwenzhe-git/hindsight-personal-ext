@@ -442,7 +442,7 @@ def main():
     print("\n装好了。验证：")
     print(f"  python3 {pathlib.Path(args.hindsight_home) / 'personal-sync.py'}          # dry-run 看要搬什么")
     print(f"  python3 {pathlib.Path(args.hindsight_home) / 'personal-inject.py'}       # 看常驻层注入内容")
-    print(f"  更新：./update.sh（拉取 + 按存档参数重装）")
+    print(f"  更新：git-clone 模式 ./update.sh；npm 全局模式 hpe update")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,25 @@
+{
+  "name": "hindsight-personal-ext",
+  "version": "0.1.0",
+  "description": "Personal memory layer for Hindsight: preferences and corrections that follow you across projects and agents.",
+  "license": "Apache-2.0",
+  "bin": {
+    "hindsight-personal-ext": "bin/cli.js",
+    "hpe": "bin/cli.js"
+  },
+  "files": [
+    "bin/",
+    "scripts/",
+    "docs/",
+    "config/",
+    "install.sh",
+    "uninstall.sh",
+    "update.sh",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "private": true
+}
