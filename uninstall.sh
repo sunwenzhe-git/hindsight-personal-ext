@@ -75,9 +75,11 @@ PY
 fi
 
 echo "删脚本…"
-rm -f "$HINDSIGHT_HOME"/personal-sync.py "$HINDSIGHT_HOME"/personal-inject.py \
-      "$HINDSIGHT_HOME"/personal-recall.py "$HINDSIGHT_HOME"/pi/personal-memory.ts \
+rm -f "$HINDSIGHT_HOME"/personal-sync.py "$HINDSIGHT_HOME"/personal-tidy.py \
+      "$HINDSIGHT_HOME"/personal-inject.py "$HINDSIGHT_HOME"/personal-recall.py \
+      "$HINDSIGHT_HOME"/pi/personal-memory.ts \
       "$HINDSIGHT_HOME"/personal-ext-install.json "$HINDSIGHT_HOME"/personal-ext-install.json.tmp
 
 echo
 echo "卸完了。personal 库里的数据没动——要删的话去 Hindsight 控制台或调 API。"
+echo "整理清单、退役台账、去重状态和缓存也都留着（都是个人内容）。"

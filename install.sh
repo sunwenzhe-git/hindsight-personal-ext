@@ -24,7 +24,8 @@ echo "Hindsight 目录:  $HINDSIGHT_HOME"
 echo
 
 mkdir -p "$HINDSIGHT_HOME/pi"
-cp "$HERE/scripts/personal-sync.py" "$HERE/scripts/personal-inject.py" "$HERE/scripts/personal-recall.py" "$HINDSIGHT_HOME/"
+cp "$HERE/scripts/personal-sync.py" "$HERE/scripts/personal-tidy.py" \
+   "$HERE/scripts/personal-inject.py" "$HERE/scripts/personal-recall.py" "$HINDSIGHT_HOME/"
 cp "$HERE/scripts/pi/personal-memory.ts" "$HINDSIGHT_HOME/pi/"
 chmod +x "$HINDSIGHT_HOME"/personal-*.py
 echo "脚本已复制到 $HINDSIGHT_HOME"
