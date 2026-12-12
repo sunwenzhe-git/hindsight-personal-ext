@@ -12,7 +12,7 @@
    ```
 
 3. 用 PR 模板填写：改动摘要、检查清单、问题、决策、涉及改动面。
-4. 检查通过后合入。`main` 启用了规则（`protect-main`）：不能直推，改动必须走 PR，GitHub Actions 的「Repo checks」通过且分支不落后于 `main` 才能合并；不要求审批。合入方式不限（squash / merge / rebase 都可以），不自动删分支。
+4. 检查通过后合入。`main` 启用了规则（`protect-main` / `protect-main-pr-checks`）：禁止删除、强推、新建 `main`；仓库创建者有绕过（与 atlas 一致），可以直推。其他人必须走 PR，GitHub Actions 的「Repo checks」通过且分支不落后于 `main` 才能合并；不要求审批。合入方式不限（squash / merge / rebase 都可以），不自动删分支。
 
 ## 必须绿的检查
 
