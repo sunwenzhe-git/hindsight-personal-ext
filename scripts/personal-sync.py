@@ -72,17 +72,34 @@ def list_personal_memories(bank):
 
 
 def load_state():
-    if STATE_PATH.exists():
-        try:
-            return json.loads(STATE_PATH.read_text())
-        except Exception:
-            pass
-    return {"done": {}}
+    """状态文件坏了就停。当成「从没搬过」继续跑，会把搬过的片段全部重搬——
+    personal-tidy.py 退役过的记忆也会跟着回来。"""
+    if not STATE_PATH.exists():
+        return {"done": {}}
+    try:
+        state = json.loads(STATE_PATH.read_text())
+    except (OSError, ValueError) as e:
+        print(f"去重状态 {STATE_PATH} 读不了（{e}）。停在这里：继续跑会把搬过的片段全部重搬，"
+              "退役过的记忆也会回来。先修好或挪走这个文件再跑。", file=sys.stderr)
+        sys.exit(1)
+    stop = (f"去重状态 {STATE_PATH} 格式不对（应是一个含 done 的 JSON 对象）。"
+            "停在这里：继续跑会把搬过的片段全部重搬。先修好或挪走这个文件再跑。")
+    if not isinstance(state, dict):
+        print(stop, file=sys.stderr)
+        sys.exit(1)
+    state.setdefault("done", {})
+    if not isinstance(state["done"], dict):
+        print(stop, file=sys.stderr)
+        sys.exit(1)
+    return state
 
 
 def save_state(state):
+    """原子写：先写临时文件再替换，中断也不会留下半个文件。"""
     STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
-    STATE_PATH.write_text(json.dumps(state, ensure_ascii=False, indent=1))
+    tmp = STATE_PATH.with_name(STATE_PATH.name + ".tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1))
+    os.replace(tmp, STATE_PATH)
 
 
 def main():

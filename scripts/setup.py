@@ -213,16 +213,24 @@ def install_hooks(hosts, python_bin, home):
 
 # ---------------------------------------------------------------- cron
 
+def cron_line(python_bin, home, hour, banks):
+    """一行里先搬运、再整理。整理对库只读，没新条目时不调模型。
+    放在同一行，安装和卸载按 personal-sync.py 过滤旧行的逻辑就不用改。"""
+    home = pathlib.Path(home)
+    bank_args = " ".join(f"--bank {shlex.quote(b)}" for b in banks)
+    sync = (f"{shlex.quote(python_bin)} {shlex.quote(str(home / 'personal-sync.py'))} "
+            f"--apply {bank_args} >> {shlex.quote(str(home / 'personal-sync.log'))} 2>&1")
+    tidy = (f"{shlex.quote(python_bin)} {shlex.quote(str(home / 'personal-tidy.py'))} "
+            f">> {shlex.quote(str(home / 'personal-tidy.log'))} 2>&1")
+    return f"0 {hour} * * * {sync} ; {tidy}"
+
+
 def install_cron(python_bin, home, hour, banks):
     if not banks:
         print("  没有指定仓库库（--repo-bank 或 HINDSIGHT_REPO_BANKS），跳过 cron——"
               "否则每天不知道搬哪个库", file=sys.stderr)
         return
-    sync = pathlib.Path(home) / "personal-sync.py"
-    log = pathlib.Path(home) / "personal-sync.log"
-    bank_args = " ".join(f"--bank {shlex.quote(b)}" for b in banks)
-    line = (f"0 {hour} * * * {shlex.quote(python_bin)} {shlex.quote(str(sync))} "
-            f"--apply {bank_args} >> {shlex.quote(str(log))} 2>&1")
+    line = cron_line(python_bin, home, hour, banks)
     try:
         cur = subprocess.run(["crontab", "-l"], capture_output=True, text=True).stdout
     except FileNotFoundError:
@@ -235,7 +243,7 @@ def install_cron(python_bin, home, hour, banks):
     except subprocess.CalledProcessError as e:
         print(f"  写 crontab 失败（{e}）。手动把这行加进 crontab -e：\n    {line}", file=sys.stderr)
         return
-    print(f"  crontab 已写：每天 {hour}:00 跑 personal-sync.py（库：{', '.join(banks)}）")
+    print(f"  crontab 已写：每天 {hour}:00 跑 personal-sync.py，随后跑 personal-tidy.py（库：{', '.join(banks)}）")
 
 
 # ---------------------------------------------------------------- install config

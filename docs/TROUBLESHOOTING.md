@@ -101,17 +101,55 @@ for m in json.load(sys.stdin)['results'][:5]:
 
 **原因**：搬运时 `context` 没区分说话人。`scripts/personal-sync.py` 里已经写死了区分（user turns / assistant turns），如果你改过这段，检查一下。
 
-修已有数据：PATCH 那条记忆 `state: invalidated` 软退役。
+修已有数据：跑一遍整理，在清单里找到它，`--apply 编号`。
+
+**不能直接 PATCH observation**：服务器会返回 400（observation 是从来源派生的，会重新生成）。要做的是把它底下的来源事实标成失效：
 
 ```bash
-curl -s -X PATCH "http://localhost:8919/v1/default/banks/personal/memories/{memory_id}" \
+# 1. 找到这条 observation，看它的 source_memory_ids
+curl -s "http://localhost:8919/v1/default/banks/personal/memories/list?type=observation&q=说错的那几个字" | python3 -m json.tool
+
+# 2. 对每个来源事实做软退役（可逆：把 state 改回 valid 就恢复）
+curl -s -X PATCH "http://localhost:8919/v1/default/banks/personal/memories/{来源事实的 id}" \
   -H "Content-Type: application/json" \
   -d '{"state":"invalidated","reason":"归属错误"}'
 ```
 
+## 整理清单
+
+每天搬运完会自动审计一次。下面是手动跑、手动处理的命令：
+
+```bash
+python3 ~/.hindsight/personal-tidy.py                  # 审计：不改库，写清单
+python3 ~/.hindsight/personal-tidy.py --show           # 再看一遍清单，不连 API
+python3 ~/.hindsight/personal-tidy.py --apply 3,5-9    # 退役：只动你选的编号
+python3 ~/.hindsight/personal-tidy.py --keep 7         # 标记保留，正文不变就不再报
+python3 ~/.hindsight/personal-tidy.py --undo           # 撤销上一次退役
+```
+
+清单有五节：建议退役 / 重复 / 互相矛盾 / 同源重复（仅供参考）/ 退役过又出现。前三节是模型判断的候选；后两节不经过模型，是脚本直接算出来的（同源重复看来源关系，退役过又出现看退役台账）。
+
+**这条明显该留，却被放到「建议退役」里**：模型判错了。`--keep 编号` 标记保留，正文不变就不再报。
+
+**想看模型为什么这么判**：加 `HINDSIGHT_TIDY_DEBUG=1` 再跑审计，每批送审的内容和模型的原样返回会记到 `~/.hindsight/personal-tidy-state.json.debug.log`。已经审过的条目不会重审，所以只有新条目会留下记录；想重审整库，把 `HINDSIGHT_TIDY_STATE` 指到一个新文件——等于整库重审，会重新花一次审计的 token，编号也会从头编。
+
+**退役时提示「和下面这些来自同样的原始记录」**：同源检查生效了。那些条目共用来源，单独退役会把它们一起删掉。确认要一起退役，就按提示把编号补上；不想动它们，就别退这一条。
+
+**退役过的内容又出现了**：清单的「退役过又出现」一节会列出来，选编号再退一次。多半是片段被重新搬运，或者记忆文件被重新导入；后一种情况应该改源文件。
+
+**提示「状态文件 … 读不了」**：`~/.hindsight/personal-tidy-state.json` 坏了。它存着编号和退役台账，脚本故意停下来。修不好就把它挪走，代价是编号从头编、退役台账清空。
+
+**搬运报「去重状态 … 读不了」**：`~/.hindsight/personal-sync-state.json` 坏了。脚本故意停下来，因为继续跑会把搬过的片段全部重搬，退役过的记忆也会回来。确认不需要保留去重记录，再把这个文件挪走。
+
+**第一次审计比较慢**：第一次要把整库审一遍，之后只审新条目。第一遍每批 40 条，大约 45 秒；之后还要给留下来的条目配对判一遍。想分小批设 `HINDSIGHT_TIDY_BATCH`。
+
+**整理没自动跑**：`tail -20 ~/.hindsight/personal-tidy.log` 看日志。它和搬运在同一行定时任务里，日志分两个文件。
+
+**撤销后某条观察没回来**：撤销恢复的是原始事实，观察由整合自动重建，是否重建、怎么措辞由整合决定；一次性内容整合时本来就可能不生成观察。
+
 ## 删一条记忆
 
-`DELETE /memories/{id}` 是 405。正确的做法是软退役（见上），或者按条件批量删（`DELETE /memories?type=world`）。
+`DELETE /memories/{id}` 是 405。正确的做法是软退役（见上），或者按条件批量删（`DELETE /memories?type=world`）。软退役的对象只能是原始事实（world / experience）；observation 退役不了，退役它的来源它就消失。
 
 ## 常见 API 细节
 
