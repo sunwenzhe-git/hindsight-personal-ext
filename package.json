@@ -1,6 +1,6 @@
 {
   "name": "hindsight-personal-ext",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Personal memory layer for Hindsight: preferences and corrections that follow you across projects and agents.",
   "keywords": [
     "hindsight",
