@@ -112,11 +112,12 @@ def _has_script(groups, name):
     return any(name in json.dumps(g, ensure_ascii=False) for g in groups)
 
 
-def _claude_style(path, python_bin, home, use_args=True):
-    """Qoder / Claude Code：hooks.<Event>[].hooks[]，timeout 秒。
+def _claude_style(path, python_bin, home, use_args=True, ensure_version=False):
+    """Qoder / Claude Code / Trae：hooks.<Event>[].hooks[]，timeout 秒。
 
-    Qoder 用 exec 形式（command + args）；Claude Code 的 command 是整条命令字符串
+    Qoder 用 exec 形式（command + args）；Claude Code 和 Trae 的 command 是整条命令字符串
     （官方 installer 的 cmdHook 就是这么写的，args 不是它的字段）。
+    Trae 的 hooks.json 顶层还要有 version: 1。
     """
     if not path.parent.exists():
         print(f"  {path} 的宿主目录不存在，跳过", file=sys.stderr)
@@ -124,6 +125,10 @@ def _claude_style(path, python_bin, home, use_args=True):
     s = _read_json(path)
     if s is None:
         return
+    changed = False
+    if ensure_version and s.get("version") != 1:
+        s["version"] = 1
+        changed = True
     h = s.setdefault("hooks", {})
     for event, script, args, timeout in (
         ("SessionStart", "personal-inject.py", ["SessionStart"], 60),
@@ -142,8 +147,10 @@ def _claude_style(path, python_bin, home, use_args=True):
                      "command": " ".join(shlex.quote(x) for x in [python_bin, script_path] + args),
                      "timeout": timeout}
         groups.append({"hooks": [entry]})
+        changed = True
         print(f"  {path.name} {event} ← {script}")
-    _write_json(path, s)
+    if changed:
+        _write_json(path, s)
 
 
 def _zcode_style(path, python_bin, home):
@@ -154,9 +161,14 @@ def _zcode_style(path, python_bin, home):
     s = _read_json(path)
     if s is None:
         return
+    changed = False
     hooks = s.setdefault("hooks", {})
-    hooks["enabled"] = True
-    hooks.setdefault("maxOutputBytes", 32768)
+    if hooks.get("enabled") is not True:
+        hooks["enabled"] = True
+        changed = True
+    if "maxOutputBytes" not in hooks:
+        hooks["maxOutputBytes"] = 32768
+        changed = True
     ev = hooks.setdefault("events", {})
     for event, script, args, timeout in (
         ("SessionStart", "personal-inject.py", ["SessionStart"], 60000),
@@ -169,8 +181,10 @@ def _zcode_style(path, python_bin, home):
         # 单独成组，别塞进用户已有的 matcher 组里。
         groups.append({"hooks": [{"type": "process", "command": python_bin,
                                   "args": [str(home / script)] + args, "timeoutMs": timeout}]})
+        changed = True
         print(f"  zcode {event} ← {script}")
-    _write_json(path, s)
+    if changed:
+        _write_json(path, s)
 
 
 def _pi_style(path, python_bin, home):
@@ -191,7 +205,14 @@ def _pi_style(path, python_bin, home):
     print(f"  pi extensions ← {target}")
 
 
-KNOWN_HOSTS = ("qoder", "claude-code", "zcode", "pi")
+def _trae_hook_paths():
+    """Trae CN 用 ~/.trae-cn/hooks.json，国际版用 ~/.trae/hooks.json；存在哪个就写哪个。"""
+    home = pathlib.Path.home()
+    return [p for p in (home / ".trae-cn" / "hooks.json",
+                        home / ".trae" / "hooks.json") if p.parent.exists()]
+
+
+KNOWN_HOSTS = ("qoder", "claude-code", "zcode", "pi", "trae")
 
 
 def install_hooks(hosts, python_bin, home):
@@ -206,6 +227,15 @@ def install_hooks(hosts, python_bin, home):
         "pi": (pathlib.Path.home() / ".pi" / "agent" / "settings.json", _pi_style),
     }
     for host in hosts:
+        if host == "trae":
+            paths = _trae_hook_paths()
+            if not paths:
+                print("  Trae 的宿主目录不存在（~/.trae-cn 或 ~/.trae），跳过", file=sys.stderr)
+                continue
+            for path in paths:
+                print(f"[{host}] {path}")
+                _claude_style(path, python_bin, home, use_args=False, ensure_version=True)
+            continue
         path, fn = dispatch[host]
         print(f"[{host}] {path}")
         fn(path, python_bin, home)
@@ -296,7 +326,10 @@ def detect_hosts():
         "zcode": home / ".zcode" / "cli",
         "pi": home / ".pi" / "agent",
     }
-    return [h for h, p in candidates.items() if p.exists()]
+    hosts = [h for h, p in candidates.items() if p.exists()]
+    if any((home / d).exists() for d in (".trae-cn", ".trae")):
+        hosts.append("trae")
+    return hosts
 
 
 def bank_ids():
@@ -489,7 +522,8 @@ def interactive_wizard(saved=None, line_mode=False):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--repo-bank", action="append", default=[], help="要加 personal 词表的仓库库 id，可重复")
-    ap.add_argument("--host", action="append", default=[], help="qoder / claude-code / zcode / pi，可重复")
+    ap.add_argument("--host", action="append", default=[],
+                    help="qoder / claude-code / zcode / pi / trae，可重复")
     ap.add_argument("--hindsight-home", default=str(pathlib.Path.home() / ".hindsight"))
     ap.add_argument("--python", default=sys.executable)
     ap.add_argument("--cron-hour", type=int, default=None, help="每天几点跑搬运，默认 3（或上次安装值）")

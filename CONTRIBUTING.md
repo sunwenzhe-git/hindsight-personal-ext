@@ -23,7 +23,8 @@
 - `scripts/*.py` 和 `tests/*.py` 的 Python 语法；
 - `bin/cli.js` 的 node 语法，以及 `--version` / `--help` / 未知命令退出码；
 - `npm pack --dry-run` 的包内容：必需文件在，缓存/状态/清单/安装存档不在；
-- `personal-tidy.py` 和 `personal-sync.py` 的行为：进程里起一个假 Hindsight API，记录每一次请求，断言「不该改库的时候零写请求」（`tests/personal_tidy_test.py`）。
+- `personal-tidy.py` 和 `personal-sync.py` 的行为：进程里起一个假 Hindsight API，记录每一次请求，断言「不该改库的时候零写请求」（`tests/personal_tidy_test.py`）；
+- Trae 宿主 hook 与卸载的行为：在隔离 HOME 里验证安装幂等、保留官方 coding-agent hook、`version: 1`、卸载只清 personal 条目（`tests/setup_hooks_test.py`）。
 
 GitHub Actions 在 PR 和 push 到 `main` 时跑同一条命令。检查失败不允许合入——这是约定，不是机器强制。
 

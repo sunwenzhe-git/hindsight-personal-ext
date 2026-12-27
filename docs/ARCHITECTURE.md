@@ -138,6 +138,7 @@ Hindsight 的 bank 之间**完全隔离**（官方原文：「Banks are complete
 - **抽取由 LLM 判定，会错也会漏**。`optional` 默认 true，模型觉得不适用就不贴。
 - **Qoder 的 MCP 侧 workspace 是 `/`**（hook 侧 cwd 正确）。跨 bank 的 MCP 工具要靠 `HINDSIGHT_MCP_PROJECT_CWD` 修正。
 - **pi 的按需层**在 `before_agent_start` 里用 `event.prompt` 做 recall，依赖 pi 的 `BeforeAgentStartUserEvent` 有 `prompt` 字段（1.7.0 有）。
+- **Trae 的 hook 在精简 PATH 下运行**（只有 `/usr/bin:/bin:/usr/sbin:/sbin`）：hook 命令里的解释器必须是绝对路径，安装时显式传 `HINDSIGHT_PYTHON=/usr/bin/python3`；Trae CN 用 `~/.trae-cn/hooks.json`，国际版用 `~/.trae/hooks.json`，与官方 coding-agent 插件共用同一个文件。
 - **整理只审 observation**。开发机上 212 条原始事实里有 9 条没有 observation，审不到；常驻层的 reflect 没限定类型，仍会读到它们。
 - **有些矛盾库里找不到**。推翻某条说法的那句话不在库里，就无从对比。
 - **跨库重复可能是结构性的**。搬运给每条来源事实打了 `from:<库>` 标签，整合按标签分作用域，接的库越多，同一条原则的副本可能越多。这是从作用域接口的返回推出来的，没在第二个库上实测。

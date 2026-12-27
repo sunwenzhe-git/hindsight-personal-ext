@@ -260,7 +260,7 @@ hpe init
 
 `hpe init` 在终端里是**多选列表**（能探测的先探测成默认选中）：
 
-1. 选要挂 hook 的宿主（自动探测已装的 `qoder` / `claude-code` / `zcode` / `pi`）
+1. 选要挂 hook 的宿主（自动探测已装的 `qoder` / `claude-code` / `zcode` / `pi` / `trae`）
 2. 选要加 personal 词表的仓库库（自动列出已有的 `coding-agent::*`，列表可滚动）
 3. 输入每天几点跑搬运（回车默认 3）
 
@@ -297,6 +297,12 @@ cd hindsight-personal-ext && ./install.sh
 ./install.sh --repo-bank coding-agent::my-project --host qoder --host zcode
 ```
 
+Trae 的 hook 由 Trae 进程在精简 PATH 下执行（只有 `/usr/bin:/bin:/usr/sbin:/sbin`），所以装 Trae 时显式指定系统 python 的绝对路径，别用 pyenv shim 或 Homebrew 路径：
+
+```bash
+HINDSIGHT_PYTHON=/usr/bin/python3 ./install.sh --host zcode --host trae
+```
+
 无参数、无存档、且 stdin 不是终端时，会直接报错退出（不会挂起等输入）。这类环境要走引导，用 `--interactive --line-mode` 并喂入逗号分隔的答案；npm 模式同理：`hpe init --interactive --line-mode`。
 
 参数（两种模式通用）：
@@ -304,7 +310,7 @@ cd hindsight-personal-ext && ./install.sh
 | 参数 | 说明 |
 |---|---|
 | `--repo-bank <id>` | 要加 personal 词表的仓库库，可重复。库 id 就是 Hindsight 里那个名字，比如 `coding-agent::my-project` |
-| `--host <name>` | 挂 hook 的宿主：`qoder` / `claude-code` / `zcode` / `pi`，可重复 |
+| `--host <name>` | 挂 hook 的宿主：`qoder` / `claude-code` / `zcode` / `pi` / `trae`，可重复 |
 | `--cron-hour <n>` | 每天几点跑搬运，默认 3（或上次安装值） |
 | `--interactive` | 强制进入首次安装引导（stdin 不是终端时也可用） |
 | `--line-mode` | 不做终端多选，回退到逗号输入（脚本/非 TTY 用） |
@@ -380,9 +386,12 @@ python3 ~/.hindsight/personal-tidy.py --show     # 再看一遍清单，不连 A
 | Qoder | 用 Claude Code 的 hook 入口（官方无 Qoder 集成，但 hook 协议一致） | ✓ | ✓ |
 | zcode | 官方插件 | ✓ | ✓ |
 | pi | 官方插件 | ✓ | ✓ |
+| Trae（Trae CN / 国际版） | 官方插件 | ✓ | ✓ |
 | 其他官方支持的 harness | ✓ | 需要照 `scripts/setup.py` 里的格式加一个分支 | |
 
 Qoder 的 hook 协议实测与 Claude Code 一致（stdin 带 `session_id` / `transcript_path` / `cwd` / `hook_event_name` / `stop_hook_active`，transcript 是同构 JSONL），所以直接用 Claude Code 的 hook 入口。两者配置格式略有差别：Qoder 用 `command + args`，Claude Code 用整条 `command` 字符串。
+
+Trae 的 hooks 在 `~/.trae-cn/hooks.json`（国际版 `~/.trae/hooks.json`），格式与 Claude Code 一致（整条 `command` 字符串、`timeout` 秒、顶层 `version: 1`），并且与官方 coding-agent 插件共用同一个文件；安装器只追加/移除含 `personal-inject.py` / `personal-recall.py` 的条目，不碰官方 hook。Trae 进程的 PATH 只有 `/usr/bin:/bin:/usr/sbin:/sbin`，安装时请用 `HINDSIGHT_PYTHON=/usr/bin/python3` 指定系统 python 的绝对路径。
 
 ## 配置
 
@@ -402,7 +411,7 @@ Qoder 的 hook 协议实测与 Claude Code 一致（stdin 带 `session_id` / `tr
 | `HINDSIGHT_TIDY_REPORT` | `~/.hindsight/personal-tidy-report.md` | 整理清单 |
 | `HINDSIGHT_TIDY_BATCH` | `40` | 整理第一遍每批送审几条 |
 | `HINDSIGHT_TIDY_DEBUG` | 关 | 设为 `1`：把每批送审内容和模型的原样返回记到状态文件旁的 `.debug.log` |
-| `HINDSIGHT_PYTHON` | `python3` | python 解释器 |
+| `HINDSIGHT_PYTHON` | `python3` | python 解释器（Trae 宿主建议显式传 `/usr/bin/python3`） |
 | `HINDSIGHT_HOME` | `~/.hindsight` | 脚本安装目录 |
 
 **词表可以改**：`config/personal-bank.json` 里的 `entity_labels` 定义了七个类型（纠正 / 拍板 / 偏好 / 表态 / 新事实 / 踩坑 / 差值）。改成你自己的分类，重新跑 `install.sh` 即可——但注意**改词表不重标已有记忆**，只对新写入生效。

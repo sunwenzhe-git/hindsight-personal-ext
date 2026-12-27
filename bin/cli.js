@@ -23,7 +23,7 @@ const USAGE = `hindsight-personal-ext ${pkg.version}
 
 安装参数（同 install.sh）：
   --repo-bank <id>            要加 personal 词表的仓库库，可重复
-  --host <name>               qoder / claude-code / zcode / pi，可重复
+  --host <name>               qoder / claude-code / zcode / pi / trae，可重复
   --cron-hour <n>             每天几点跑搬运，默认 3（或上次安装值）
   --no-cron / --no-hooks      跳过对应步骤
   --interactive               强制进入首次安装引导（stdin 不是终端时也可用）

@@ -42,9 +42,24 @@ def strip(path, needles):
         nonlocal changed
         if not isinstance(groups, list):
             return
-        before = len(groups)
-        groups[:] = [g for g in groups if not hit(g)]
-        changed |= len(groups) != before
+        kept = []
+        for g in groups:
+            # 一个组里可能同时有官方 hook 和 personal hook（例如 Trae 共用 hooks.json），
+            # 只删命中 personal 脚本的条目，保留同组的其它 hook。
+            if isinstance(g, dict) and isinstance(g.get("hooks"), list):
+                inner = g["hooks"]
+                new_inner = [h for h in inner if not hit(h)]
+                if len(new_inner) != len(inner):
+                    changed = True
+                    if not new_inner:
+                        continue
+                    g = {**g, "hooks": new_inner}
+                kept.append(g)
+            elif hit(g):
+                changed = True
+            else:
+                kept.append(g)
+        groups[:] = kept
 
     hooks = s.get("hooks")
     if isinstance(hooks, dict):
@@ -69,7 +84,8 @@ def strip(path, needles):
 
 home = pathlib.Path.home()
 for p in (home / ".qoder-cn" / "settings.json", home / ".claude" / "settings.json",
-          home / ".zcode" / "cli" / "config.json", home / ".pi" / "agent" / "settings.json"):
+          home / ".zcode" / "cli" / "config.json", home / ".pi" / "agent" / "settings.json",
+          home / ".trae-cn" / "hooks.json", home / ".trae" / "hooks.json"):
     strip(p, ["personal-inject.py", "personal-recall.py", "personal-memory.ts"])
 PY
 fi

@@ -70,7 +70,10 @@ python3 ~/.hindsight/personal-inject.py | head -c 300
   - Claude Code：`~/.claude/settings.json` 同结构
   - zcode：`~/.zcode/cli/config.json` 的 `hooks.events.SessionStart`
   - pi：`~/.pi/agent/settings.json` 的 `extensions`
+  - Trae：`~/.trae-cn/hooks.json`（国际版 `~/.trae/hooks.json`）的 `hooks.SessionStart`
 - **没输出** → personal 库是空的，或者 reflect 不可用。回到第 2 步。
+
+**Trae 的 hook 找不到解释器**：Trae 进程的 PATH 只有 `/usr/bin:/bin:/usr/sbin:/sbin`，`/opt/homebrew/bin` 和 pyenv shim 都不在其中。hook 命令里必须是稳定绝对路径，用 `HINDSIGHT_PYTHON=/usr/bin/python3 ./install.sh --host trae` 重装即可；已有条目不会被覆盖，先 `./uninstall.sh` 再装可重置。
 
 **配置改了不生效**：多数宿主在启动时读配置，重启一次。
 
