@@ -38,7 +38,7 @@ their sources）；退役来源事实后，observation 自动消失，或者用�
     HINDSIGHT_TIDY_REPORT      报告文件（markdown）
     HINDSIGHT_TIDY_BATCH       第一遍每批送审条数，默认 40
     HINDSIGHT_TIDY_DEBUG       设为 1：把每批送审内容和模型的原样返回记到状态文件旁的 .debug.log
-    HINDSIGHT_CACHE_FILE       常驻层缓存；退役后删掉它，让下次开场重新归纳
+    HINDSIGHT_CACHE_FILE       常驻层缓存；退役/撤销后让它失效并更新标记，让下次重新归纳
 """
 import argparse
 import concurrent.futures
@@ -202,10 +202,34 @@ def save_state(state):
 
 
 def drop_cache():
+    """先换 epoch 让在途刷新丢弃旧结果，再写不含旧文本的失效占位。
+
+    任何本地文件异常都吞掉（尽力退回删旧缓存），绝不阻断随后退役/撤销台账的落盘。
+    """
+    epoch_path = CACHE_PATH.with_name(CACHE_PATH.name + ".epoch")
+    epoch_tmp = epoch_path.with_name("%s.%d.tmp" % (epoch_path.name, os.getpid()))
+    cache_tmp = CACHE_PATH.with_name("%s.%d.tmp" % (CACHE_PATH.name, os.getpid()))
     try:
-        CACHE_PATH.unlink()
-    except OSError:
-        pass
+        CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        epoch_tmp.write_text(os.urandom(8).hex())
+        os.chmod(str(epoch_tmp), 0o600)
+        os.replace(str(epoch_tmp), str(epoch_path))
+        cache_tmp.write_text(json.dumps(
+            {"generated_at": 0, "text": "", "invalidated": True}, ensure_ascii=False))
+        os.chmod(str(cache_tmp), 0o600)
+        os.replace(str(cache_tmp), str(CACHE_PATH))
+    except Exception:
+        try:
+            CACHE_PATH.unlink()
+        except Exception:
+            pass
+    finally:
+        for tmp in (epoch_tmp, cache_tmp):
+            try:
+                if tmp.exists():
+                    tmp.unlink()
+            except Exception:
+                pass
 
 
 def track(state, obs):

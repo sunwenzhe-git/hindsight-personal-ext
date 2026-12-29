@@ -40,7 +40,7 @@ export default (pi) => {
     const blocks = [];
 
     if (!residentDone) {
-      const resident = run(INJECT, ["SessionStart"], undefined, 60000);
+      const resident = run(INJECT, ["SessionStart", "--hook"], undefined, 60000);
       if (resident.trim()) {
         blocks.push(resident);
         residentDone = true;

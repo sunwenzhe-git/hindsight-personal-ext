@@ -6,6 +6,7 @@
 """
 import argparse
 import json
+import math
 import os
 import pathlib
 import shlex
@@ -112,12 +113,43 @@ def _has_script(groups, name):
     return any(name in json.dumps(g, ensure_ascii=False) for g in groups)
 
 
-def _claude_style(path, python_bin, home, use_args=True, ensure_version=False):
-    """Qoder / Claude Code / Trae：hooks.<Event>[].hooks[]，timeout 秒。
+def _add_hook_flag(groups, script):
+    """只给安装器自建的独立组条目原地补 --hook；混组、包装命令或手改写法一律不动。"""
+    changed = False
+    for g in groups:
+        if not isinstance(g, dict) or set(g) != {"hooks"}:
+            continue
+        inner = g["hooks"]
+        if not isinstance(inner, list) or len(inner) != 1:
+            continue
+        entry = inner[0]
+        if not isinstance(entry, dict) or entry.get("type") not in ("command", "process"):
+            continue
+        if "args" in entry:
+            args = entry["args"]
+            cmd = entry.get("command")
+            if (isinstance(args, list) and len(args) == 2
+                    and isinstance(args[0], str) and args[0].endswith(script)
+                    and args[1] == "SessionStart"
+                    and isinstance(cmd, str) and cmd and not any(c.isspace() for c in cmd)):
+                args.append("--hook")
+                changed = True
+        elif isinstance(entry.get("command"), str):
+            try:
+                parts = shlex.split(entry["command"])
+            except ValueError:
+                continue
+            if len(parts) == 3 and parts[1].endswith(script) and parts[2] == "SessionStart":
+                entry["command"] += " --hook"
+                changed = True
+    return changed
 
-    Qoder 用 exec 形式（command + args）；Claude Code 和 Trae 的 command 是整条命令字符串
-    （官方 installer 的 cmdHook 就是这么写的，args 不是它的字段）。
-    Trae 的 hooks.json 顶层还要有 version: 1。
+
+def _claude_style(path, python_bin, home, ensure_version=False):
+    """Qoder / Claude Code / Trae：hooks.<Event>[].hooks[]，整条 command 字符串，timeout 秒。
+
+    用户级 settings.json 统一用 command 字符串（Qoder 官方文档形式，Claude Code / Trae 同构）。
+    Trae 的 hooks.json 顶层还要有 version: 1（Qoder 不加）。
     """
     if not path.parent.exists():
         print(f"  {path} 的宿主目录不存在，跳过", file=sys.stderr)
@@ -131,24 +163,24 @@ def _claude_style(path, python_bin, home, use_args=True, ensure_version=False):
         changed = True
     h = s.setdefault("hooks", {})
     for event, script, args, timeout in (
-        ("SessionStart", "personal-inject.py", ["SessionStart"], 60),
+        ("SessionStart", "personal-inject.py", ["SessionStart", "--hook"], 60),
         ("UserPromptSubmit", "personal-recall.py", [], 20),
     ):
         groups = h.setdefault(event, [])
         if _has_script(groups, script):
-            print(f"  {path.name} {event} 已有 {script}，跳过")
+            if script == "personal-inject.py" and _add_hook_flag(groups, script):
+                changed = True
+                print(f"  {path} {event} 已有 {script}，已补 --hook")
+            else:
+                print(f"  {path} {event} 已有 {script}，跳过")
             continue
-        script_path = str(home / script)
-        if use_args:
-            entry = {"type": "command", "command": python_bin,
-                     "args": [script_path] + args, "timeout": timeout}
-        else:
-            entry = {"type": "command",
-                     "command": " ".join(shlex.quote(x) for x in [python_bin, script_path] + args),
-                     "timeout": timeout}
+        script_path = os.path.abspath(str(home / script))
+        entry = {"type": "command",
+                 "command": " ".join(shlex.quote(x) for x in [python_bin, script_path] + args),
+                 "timeout": timeout}
         groups.append({"hooks": [entry]})
         changed = True
-        print(f"  {path.name} {event} ← {script}")
+        print(f"  {path} {event} ← {script}")
     if changed:
         _write_json(path, s)
 
@@ -171,16 +203,21 @@ def _zcode_style(path, python_bin, home):
         changed = True
     ev = hooks.setdefault("events", {})
     for event, script, args, timeout in (
-        ("SessionStart", "personal-inject.py", ["SessionStart"], 60000),
+        ("SessionStart", "personal-inject.py", ["SessionStart", "--hook"], 60000),
         ("UserPromptSubmit", "personal-recall.py", [], 20000),
     ):
         groups = ev.setdefault(event, [])
         if _has_script(groups, script):
-            print(f"  zcode {event} 已有 {script}，跳过")
+            if script == "personal-inject.py" and _add_hook_flag(groups, script):
+                changed = True
+                print(f"  zcode {event} 已有 {script}，已补 --hook")
+            else:
+                print(f"  zcode {event} 已有 {script}，跳过")
             continue
         # 单独成组，别塞进用户已有的 matcher 组里。
+        script_path = os.path.abspath(str(home / script))
         groups.append({"hooks": [{"type": "process", "command": python_bin,
-                                  "args": [str(home / script)] + args, "timeoutMs": timeout}]})
+                                  "args": [script_path] + args, "timeoutMs": timeout}]})
         changed = True
         print(f"  zcode {event} ← {script}")
     if changed:
@@ -212,29 +249,35 @@ def _trae_hook_paths():
                         home / ".trae" / "hooks.json") if p.parent.exists()]
 
 
+def _qoder_hook_paths():
+    """Qoder 国际版用 ~/.qoder，中国版用 ~/.qoder-cn；存在哪个写哪个，都在都写。"""
+    home = pathlib.Path.home()
+    return [p for p in (home / ".qoder" / "settings.json",
+                        home / ".qoder-cn" / "settings.json") if p.parent.exists()]
+
+
 KNOWN_HOSTS = ("qoder", "claude-code", "zcode", "pi", "trae")
 
 
 def install_hooks(hosts, python_bin, home):
-    home = pathlib.Path(home)
+    home = pathlib.Path(os.path.abspath(str(home)))
     (home / "pi").mkdir(parents=True, exist_ok=True)
     dispatch = {
-        "qoder": (pathlib.Path.home() / ".qoder-cn" / "settings.json",
-                  lambda p, py, h: _claude_style(p, py, h, use_args=True)),
-        "claude-code": (pathlib.Path.home() / ".claude" / "settings.json",
-                        lambda p, py, h: _claude_style(p, py, h, use_args=False)),
+        "claude-code": (pathlib.Path.home() / ".claude" / "settings.json", _claude_style),
         "zcode": (pathlib.Path.home() / ".zcode" / "cli" / "config.json", _zcode_style),
         "pi": (pathlib.Path.home() / ".pi" / "agent" / "settings.json", _pi_style),
     }
     for host in hosts:
-        if host == "trae":
-            paths = _trae_hook_paths()
+        if host in ("qoder", "trae"):
+            paths = _qoder_hook_paths() if host == "qoder" else _trae_hook_paths()
             if not paths:
-                print("  Trae 的宿主目录不存在（~/.trae-cn 或 ~/.trae），跳过", file=sys.stderr)
+                hint = "~/.qoder 或 ~/.qoder-cn" if host == "qoder" else "~/.trae-cn 或 ~/.trae"
+                label = "Qoder" if host == "qoder" else "Trae"
+                print(f"  {label} 的宿主目录不存在（{hint}），跳过", file=sys.stderr)
                 continue
             for path in paths:
                 print(f"[{host}] {path}")
-                _claude_style(path, python_bin, home, use_args=False, ensure_version=True)
+                _claude_style(path, python_bin, home, ensure_version=(host == "trae"))
             continue
         path, fn = dispatch[host]
         print(f"[{host}] {path}")
@@ -243,8 +286,24 @@ def install_hooks(hosts, python_bin, home):
 
 # ---------------------------------------------------------------- cron
 
+def _reflect_timeout_seconds():
+    try:
+        v = float(os.environ.get("HINDSIGHT_RESIDENT_REFLECT_TIMEOUT", "300"))
+    except ValueError:
+        return 300.0
+    return v if math.isfinite(v) and v > 0 else 300.0
+
+
+def _inject_log_path():
+    """与 personal-inject.py 的缓存目录保持一致（默认 ~/.hindsight/personal-inject.log）。"""
+    custom = os.environ.get("HINDSIGHT_CACHE_FILE")
+    if custom:
+        return pathlib.Path(custom).parent / "personal-inject.log"
+    return pathlib.Path.home() / ".hindsight" / "personal-inject.log"
+
+
 def cron_line(python_bin, home, hour, banks):
-    """一行里先搬运、再整理。整理对库只读，没新条目时不调模型。
+    """一行里先搬运、再整理、最后强制刷新常驻缓存。整理对库只读，刷新用 --refresh 避开 TTL 漂移。
     放在同一行，安装和卸载按 personal-sync.py 过滤旧行的逻辑就不用改。"""
     home = pathlib.Path(home)
     bank_args = " ".join(f"--bank {shlex.quote(b)}" for b in banks)
@@ -252,7 +311,9 @@ def cron_line(python_bin, home, hour, banks):
             f"--apply {bank_args} >> {shlex.quote(str(home / 'personal-sync.log'))} 2>&1")
     tidy = (f"{shlex.quote(python_bin)} {shlex.quote(str(home / 'personal-tidy.py'))} "
             f">> {shlex.quote(str(home / 'personal-tidy.log'))} 2>&1")
-    return f"0 {hour} * * * {sync} ; {tidy}"
+    preheat = (f"{shlex.quote(python_bin)} {shlex.quote(str(home / 'personal-inject.py'))} "
+               f"--refresh >> {shlex.quote(str(_inject_log_path()))} 2>&1")
+    return f"0 {hour} * * * {sync} ; {tidy} ; {preheat}"
 
 
 def install_cron(python_bin, home, hour, banks):
@@ -273,7 +334,25 @@ def install_cron(python_bin, home, hour, banks):
     except subprocess.CalledProcessError as e:
         print(f"  写 crontab 失败（{e}）。手动把这行加进 crontab -e：\n    {line}", file=sys.stderr)
         return
-    print(f"  crontab 已写：每天 {hour}:00 跑 personal-sync.py，随后跑 personal-tidy.py（库：{', '.join(banks)}）")
+    print(f"  crontab 已写：每天 {hour}:00 依次跑搬运、整理、常驻缓存刷新（库：{', '.join(banks)}）")
+
+
+def preheat_cache(python_bin, home):
+    """安装收尾尽力预热一次常驻缓存：失败只告警，不影响已完成的安装与存档。"""
+    log_path = _inject_log_path()
+    print("  预热常驻层缓存（无新鲜缓存时调 reflect，首次可能需几十秒到几分钟）…")
+    try:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(str(log_path), "a") as log:
+            subprocess.run([python_bin, str(HERE / "personal-inject.py"), "--preheat"],
+                           stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+                           timeout=_reflect_timeout_seconds() + 60, check=True)
+        print("  常驻层缓存预热完成（已有刷新在跑则跳过，稍后自动完成）")
+    except Exception as e:
+        manual = pathlib.Path(os.path.abspath(str(home))) / "personal-inject.py"
+        print(f"  常驻层预热未完成（{e}），不影响安装；方便时可手动刷新：\n"
+              f"    {shlex.quote(python_bin)} {shlex.quote(str(manual))} --refresh\n"
+              f"    日志：{log_path}", file=sys.stderr)
 
 
 # ---------------------------------------------------------------- install config
@@ -321,12 +400,14 @@ def save_install_config(home, repo_banks, hosts, cron_hour):
 def detect_hosts():
     home = pathlib.Path.home()
     candidates = {
-        "qoder": home / ".qoder-cn",
         "claude-code": home / ".claude",
         "zcode": home / ".zcode" / "cli",
         "pi": home / ".pi" / "agent",
     }
-    hosts = [h for h, p in candidates.items() if p.exists()]
+    hosts = []
+    if any((home / d).exists() for d in (".qoder", ".qoder-cn")):
+        hosts.append("qoder")
+    hosts.extend(h for h, p in candidates.items() if p.exists())
     if any((home / d).exists() for d in (".trae-cn", ".trae")):
         hosts.append("trae")
     return hosts
@@ -634,6 +715,10 @@ def main():
         print("\n[4] --no-cron，跳过定时任务")
 
     save_install_config(args.hindsight_home, repo_banks, hosts, hour)
+
+    if hosts and not args.no_hooks:
+        print("\n[5] 常驻层缓存预热")
+        preheat_cache(args.python, args.hindsight_home)
 
     print("\n装好了。验证：")
     print(f"  python3 {pathlib.Path(args.hindsight_home) / 'personal-sync.py'}          # dry-run 看要搬什么")

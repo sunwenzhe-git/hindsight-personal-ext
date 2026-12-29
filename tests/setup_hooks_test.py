@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""setup.py 挂宿主 hook 与 uninstall.sh 清 hook 的行为测试（重点是 Trae）。
+"""setup.py 挂宿主 hook 与 uninstall.sh 清 hook 的行为测试（重点是 Trae、Qoder 与 --hook 迁移）。
 
 不碰真实 ~/.hindsight、crontab 或宿主配置：全部在临时 HOME 里跑，crontab 用假命令。
 
@@ -80,6 +80,22 @@ class TempHomeBase(unittest.TestCase):
 
 
 class DetectHostsTest(TempHomeBase):
+    def test_detects_qoder_intl_dir(self):
+        (self.home / ".qoder").mkdir()
+        self.assertIn("qoder", SETUP.detect_hosts())
+
+    def test_detects_qoder_cn_dir(self):
+        (self.home / ".qoder-cn").mkdir()
+        self.assertIn("qoder", SETUP.detect_hosts())
+
+    def test_detects_qoder_both_dirs_once(self):
+        (self.home / ".qoder").mkdir()
+        (self.home / ".qoder-cn").mkdir()
+        self.assertEqual(SETUP.detect_hosts().count("qoder"), 1)
+
+    def test_no_qoder_dir(self):
+        self.assertNotIn("qoder", SETUP.detect_hosts())
+
     def test_detects_trae_cn_dir(self):
         (self.home / ".trae-cn").mkdir()
         self.assertIn("trae", SETUP.detect_hosts())
@@ -112,13 +128,14 @@ class TraeInstallTest(TempHomeBase):
         self.assertNotIn("args", inject[0])
         self.assertIn(PYTHON, inject[0]["command"])
         self.assertIn(str(self.hindsight / "personal-inject.py"), inject[0]["command"])
-        self.assertTrue(inject[0]["command"].endswith(" SessionStart"))
+        self.assertTrue(inject[0]["command"].endswith(" SessionStart --hook"))
 
         recall = entries(data, "UserPromptSubmit")
         self.assertEqual(len(recall), 1)
         self.assertEqual(recall[0]["timeout"], 20)
         self.assertIn(str(self.hindsight / "personal-recall.py"), recall[0]["command"])
         self.assertFalse(recall[0]["command"].endswith("SessionStart"))
+        self.assertNotIn("--hook", recall[0]["command"])
 
     def test_preserves_official_hooks_and_is_idempotent(self):
         trae_dir = self.home / ".trae-cn"
@@ -246,6 +263,203 @@ class TraeInstallTest(TempHomeBase):
         self.assertEqual(path.read_text(), "{oops")
 
 
+class QoderInstallTest(TempHomeBase):
+    def qfile(self, dirname):
+        return self.home / dirname / "settings.json"
+
+    def test_international_qoder_uses_full_command_string(self):
+        (self.home / ".qoder").mkdir()
+        _, err = self.install(["qoder"])
+        path = self.qfile(".qoder")
+        self.assertTrue(path.exists(), err)
+        data = json.loads(path.read_text())
+        self.assertNotIn("version", data)  # version: 1 是 Trae hooks.json 专属，不写进 Qoder settings
+
+        inject = entries(data, "SessionStart")
+        self.assertEqual(len(inject), 1)
+        self.assertEqual(inject[0]["type"], "command")
+        self.assertNotIn("args", inject[0])
+        self.assertEqual(inject[0]["timeout"], 60)
+        self.assertIn(PYTHON, inject[0]["command"])
+        self.assertIn(str(self.hindsight / "personal-inject.py"), inject[0]["command"])
+        self.assertTrue(inject[0]["command"].endswith(" SessionStart --hook"))
+
+        recall = entries(data, "UserPromptSubmit")
+        self.assertEqual(len(recall), 1)
+        self.assertNotIn("args", recall[0])
+        self.assertIn(str(self.hindsight / "personal-recall.py"), recall[0]["command"])
+        self.assertFalse(self.qfile(".qoder-cn").exists())
+
+    def test_qoder_cn_dir_still_supported(self):
+        (self.home / ".qoder-cn").mkdir()
+        self.install(["qoder"])
+        self.assertTrue(self.qfile(".qoder-cn").exists())
+        self.assertFalse(self.qfile(".qoder").exists())
+
+    def test_both_qoder_dirs_preserve_official_hooks_and_are_idempotent(self):
+        for d in (".qoder", ".qoder-cn"):
+            (self.home / d).mkdir()
+        originals = {}
+        for d in (".qoder", ".qoder-cn"):
+            p = self.qfile(d)
+            p.write_text(json.dumps({
+                "theme": "dark",
+                "hooks": {
+                    "SessionStart": [{"hooks": [OFFICIAL_SESSION]}],
+                    "Stop": [{"hooks": [OFFICIAL_STOP]}],
+                },
+            }, ensure_ascii=False, indent=2))
+            originals[d] = p.read_bytes()
+
+        self.install(["qoder"])
+        for d in (".qoder", ".qoder-cn"):
+            data = json.loads(self.qfile(d).read_text())
+            self.assertEqual(data["theme"], "dark")
+            self.assertEqual(entries(data, "Stop"), [OFFICIAL_STOP])
+            session = entries(data, "SessionStart")
+            self.assertEqual(session.count(OFFICIAL_SESSION), 1)
+            self.assertEqual(len(session), 2)
+            self.assertEqual(len(entries(data, "UserPromptSubmit")), 1)
+            self.assertEqual((self.home / d / "settings.json.hindsight-backup").read_bytes(),
+                             originals[d])
+
+        snapshot = {d: self.qfile(d).read_bytes() for d in (".qoder", ".qoder-cn")}
+        out2, _ = self.install(["qoder"])
+        self.assertIn("已有 personal-inject.py，跳过", out2)
+        for d in (".qoder", ".qoder-cn"):
+            self.assertEqual(self.qfile(d).read_bytes(), snapshot[d])
+
+    def test_missing_qoder_dirs_skip_without_creating_them(self):
+        _, err = self.install(["qoder"])
+        self.assertIn("~/.qoder", err)
+        self.assertIn("~/.qoder-cn", err)
+        self.assertIn("跳过", err)
+        self.assertFalse((self.home / ".qoder").exists())
+        self.assertFalse((self.home / ".qoder-cn").exists())
+
+    def test_malformed_one_dir_does_not_block_the_other(self):
+        for d in (".qoder", ".qoder-cn"):
+            (self.home / d).mkdir()
+        self.qfile(".qoder").write_text("{bad json")
+        self.qfile(".qoder-cn").write_text("{}")
+        _, err = self.install(["qoder"])
+        self.assertIn("不是合法 JSON", err)
+        self.assertEqual(self.qfile(".qoder").read_text(), "{bad json")
+        data = json.loads(self.qfile(".qoder-cn").read_text())
+        self.assertEqual(len(entries(data, "SessionStart")), 1)
+        self.assertEqual(len(entries(data, "UserPromptSubmit")), 1)
+
+
+class HookFlagAndOtherHostsTest(TempHomeBase):
+    def test_legacy_installer_args_entry_gets_hook_flag_in_place(self):
+        qdir = self.home / ".qoder"
+        qdir.mkdir()
+        legacy = {"type": "command", "command": PYTHON,
+                  "args": ["/custom/.hindsight/personal-inject.py", "SessionStart"], "timeout": 60}
+        path = qdir / "settings.json"
+        path.write_text(json.dumps({"hooks": {"SessionStart": [{"hooks": [dict(legacy)]}]}}))
+        before = path.read_bytes()
+
+        self.install(["qoder"])
+        data = json.loads(path.read_text())
+        groups = data["hooks"]["SessionStart"]
+        self.assertEqual(len(groups), 1)
+        got = groups[0]["hooks"][0]
+        self.assertEqual(got["command"], PYTHON)  # 不改解释器
+        self.assertEqual(got["args"], ["/custom/.hindsight/personal-inject.py", "SessionStart", "--hook"])
+        self.assertEqual((qdir / "settings.json.hindsight-backup").read_bytes(), before)
+
+        after_first = path.read_bytes()
+        out2, _ = self.install(["qoder"])
+        self.assertIn("跳过", out2)
+        self.assertEqual(path.read_bytes(), after_first)
+
+    def test_legacy_string_command_with_quoted_space_gets_hook_suffix(self):
+        qdir = self.home / ".qoder-cn"
+        qdir.mkdir()
+        old_cmd = '/usr/bin/python3 "/opt/u name/.hindsight/personal-inject.py" SessionStart'
+        path = qdir / "settings.json"
+        path.write_text(json.dumps({"hooks": {"SessionStart": [{
+            "hooks": [{"type": "command", "command": old_cmd, "timeout": 60}]}]}}))
+        self.install(["qoder"])
+        entry = entries(json.loads(path.read_text()), "SessionStart")[0]
+        self.assertEqual(entry["command"], old_cmd + " --hook")
+        self.assertNotIn("args", entry)
+
+        after_first = path.read_bytes()
+        self.install(["qoder"])
+        self.assertEqual(path.read_bytes(), after_first)
+
+    def test_mixed_wrapped_and_non_dict_groups_are_left_untouched(self):
+        tdir = self.home / ".trae-cn"
+        tdir.mkdir()
+        mixed_inject = {
+            "type": "command",
+            "command": '/usr/bin/python3 "/Users/u/.hindsight/personal-inject.py" SessionStart',
+            "timeout": 60,
+        }
+        wrapped_inject = {
+            "type": "command",
+            "command": "env FOO=1 /usr/bin/python3 /x/personal-inject.py SessionStart",
+            "timeout": 60,
+        }
+        personal_recall = {
+            "type": "command",
+            "command": "/usr/bin/python3 /x/personal-recall.py",
+            "timeout": 20,
+        }
+        path = tdir / "hooks.json"
+        path.write_text(json.dumps({
+            "version": 1,
+            "hooks": {
+                "SessionStart": [
+                    {"hooks": [OFFICIAL_SESSION, mixed_inject], "matcher": "custom"},
+                    {"matcher": "x", "hooks": [wrapped_inject]},
+                    "non-dict-group",
+                ],
+                "UserPromptSubmit": [{"hooks": [personal_recall]}],
+            },
+        }, ensure_ascii=False, indent=2) + "\n")
+        before = path.read_bytes()
+        self.install(["trae"])
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse((tdir / "hooks.json.hindsight-backup").exists())
+
+    def test_claude_zcode_and_pi_pass_hook_flag(self):
+        (self.home / ".claude").mkdir()
+        self.install(["claude-code"])
+        cdata = json.loads((self.home / ".claude" / "settings.json").read_text())
+        cinject = entries(cdata, "SessionStart")[0]
+        self.assertNotIn("args", cinject)
+        self.assertTrue(cinject["command"].endswith(" SessionStart --hook"))
+        self.assertNotIn("--hook", entries(cdata, "UserPromptSubmit")[0]["command"])
+
+        (self.home / ".zcode" / "cli").mkdir(parents=True)
+        self.install(["zcode"])
+        zpath = self.home / ".zcode" / "cli" / "config.json"
+        zdata = json.loads(zpath.read_text())
+        self.assertTrue(zdata["hooks"]["enabled"])
+        zev = zdata["hooks"]["events"]
+        self.assertEqual(zev["SessionStart"][0]["hooks"][0]["args"],
+                         [str(self.hindsight / "personal-inject.py"), "SessionStart", "--hook"])
+        self.assertEqual(zev["SessionStart"][0]["hooks"][0]["timeoutMs"], 60000)
+        self.assertNotIn("--hook", zev["UserPromptSubmit"][0]["hooks"][0]["args"])
+
+        # 存量 zcode 安装器条目原地补 --hook
+        legacy_args = [str(self.hindsight / "personal-inject.py"), "SessionStart"]
+        zdata["hooks"]["events"]["SessionStart"] = [{"hooks": [{
+            "type": "process", "command": PYTHON, "args": legacy_args, "timeoutMs": 60000}]}]
+        zpath.write_text(json.dumps(zdata))
+        self.install(["zcode"])
+        self.assertEqual(len(zdata["hooks"]["events"]["SessionStart"]), 1)
+        got = json.loads(zpath.read_text())
+        self.assertEqual(got["hooks"]["events"]["SessionStart"][0]["hooks"][0]["args"],
+                         legacy_args + ["--hook"])
+
+        ts_src = (ROOT / "scripts" / "pi" / "personal-memory.ts").read_text()
+        self.assertIn('["SessionStart", "--hook"]', ts_src)
+
+
 class UninstallTest(TempHomeBase):
     def setUp(self):
         super().setUp()
@@ -262,6 +476,9 @@ class UninstallTest(TempHomeBase):
         self.crontab_state.write_text(
             "0 5 * * * echo keep\n"
             "0 12 * * * python3 /x/.hindsight/personal-sync.py --apply\n"
+            "0 3 * * * python3 /x/.hindsight/personal-sync.py --apply ; "
+            "python3 /x/.hindsight/personal-tidy.py ; "
+            "python3 /x/.hindsight/personal-inject.py --refresh\n"
         )
         fake_crontab = self.fakebin / "crontab"
         fake_crontab.write_text(
@@ -387,6 +604,53 @@ class UninstallTest(TempHomeBase):
         crontab = self.crontab_state.read_text()
         self.assertIn("0 5 * * * echo keep", crontab)
         self.assertNotIn("personal-sync.py", crontab)
+        self.assertNotIn("personal-inject.py", crontab)
+        self.assertNotIn("personal-tidy.py", crontab)
+
+    def test_uninstall_cleans_both_qoder_dirs_and_keeps_other_entries(self):
+        cn = self.home / ".qoder-cn" / "settings.json"
+        cn.parent.mkdir()
+        cn.write_text(json.dumps({
+            "theme": "dark",
+            "hooks": {
+                "SessionStart": [{"hooks": [
+                    OFFICIAL_SESSION,
+                    {"type": "command", "command": PYTHON,
+                     "args": ["/old/.hindsight/personal-inject.py", "SessionStart"], "timeout": 60},
+                ]}],
+                "UserPromptSubmit": [{"hooks": [OFFICIAL_PROMPT]}],
+            },
+        }, ensure_ascii=False, indent=2))
+
+        intl = self.home / ".qoder" / "settings.json"
+        intl.parent.mkdir()
+        intl.write_text(json.dumps({
+            "hooks": {
+                "SessionStart": [{"hooks": [
+                    OFFICIAL_SESSION,
+                    {"type": "command", "command": "/py /x/.hindsight/personal-inject.py SessionStart --hook",
+                     "timeout": 60},
+                ]}],
+                "Stop": [{"hooks": [OFFICIAL_STOP]}],
+            },
+        }, ensure_ascii=False, indent=2))
+        before_cn, before_intl = cn.read_bytes(), intl.read_bytes()
+
+        r = self.run_uninstall()
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        d_cn = json.loads(cn.read_text())
+        self.assertEqual(d_cn["theme"], "dark")
+        self.assertEqual(entries(d_cn, "SessionStart"), [OFFICIAL_SESSION])
+        self.assertEqual(entries(d_cn, "UserPromptSubmit"), [OFFICIAL_PROMPT])
+        self.assertEqual((cn.parent / "settings.json.hindsight-backup").read_bytes(), before_cn)
+
+        d_intl = json.loads(intl.read_text())
+        self.assertEqual(entries(d_intl, "SessionStart"), [OFFICIAL_SESSION])
+        self.assertEqual(entries(d_intl, "Stop"), [OFFICIAL_STOP])
+        self.assertEqual((intl.parent / "settings.json.hindsight-backup").read_bytes(), before_intl)
+        self.assertNotIn("personal-inject.py", cn.read_text() + intl.read_text())
+        self.assertNotIn("personal-inject.py", self.crontab_state.read_text())
 
     def test_reinstall_after_uninstall_readds_only_personal_hooks(self):
         cn, intl = self.write_trae_files()

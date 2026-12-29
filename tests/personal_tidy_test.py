@@ -7,6 +7,7 @@
 运行: python3 tests/personal_tidy_test.py   （由 tests/check.sh 调起）
 """
 import contextlib
+import fcntl
 import http.server
 import importlib.util
 import io
@@ -15,11 +16,13 @@ import os
 import pathlib
 import re
 import shutil
+import shlex
 import stat
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 import urllib.parse
@@ -46,6 +49,10 @@ class FakeBank:
         self.dropped_once = False
         self.recall_fail = False       # recall 一律返回 500
         self.page = 2                  # list 接口每页最多返回几条，逼脚本翻页
+        self.resident_text = "通用原则甲"   # personal-inject 常驻归纳专用响应，不影响整理断言
+        self.resident_code = 200
+        self.resident_gate = None          # 非 None 时 handler 等它放行（模拟慢 LLM）
+        self.resident_calls = 0
 
     def add(self, fid, text, doc, tags, ftype="world"):
         self.facts[fid] = {"id": fid, "type": ftype, "text": text, "document_id": doc,
@@ -104,13 +111,18 @@ def recall(query):
 
 
 def reflect(body):
+    query = body.get("query") or ""
+    if "通用原则是什么" in query:
+        BANK.resident_calls += 1
+        if BANK.resident_gate is not None:
+            BANK.resident_gate.wait(timeout=15)
+        return BANK.resident_code, {"text": BANK.resident_text}
     BANK.reflect_calls += 1
     if BANK.on_reflect:
         BANK.on_reflect(BANK.reflect_calls)
     if BANK.reflect_calls in BANK.fail_reflect_at:
         return 500, {"detail": "stub: reflect failed"}
     usage = {"input_tokens": 100, "output_tokens": 10, "cached_tokens": 50}
-    query = body.get("query") or ""
     if "【待判断的条目对】" in query:                      # 第二遍：成对判断关系
         pairs = []
         for m in re.finditer(r"^(\d+)\. 甲：(.*)\n   乙：(.*)$", query.split("【待判断的条目对】", 1)[1], re.M):
@@ -200,6 +212,7 @@ class Base(unittest.TestCase):
     def setUp(self):
         global BANK
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="hpe-tidy-test-"))
+        self.procs = []
         self.bank = BANK = FakeBank()
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
@@ -217,6 +230,16 @@ class Base(unittest.TestCase):
                                            "HINDSIGHT_STATE_FILE": str(self.tmp / "sync.json")})
 
     def tearDown(self):
+        if self.bank.resident_gate is not None:
+            self.bank.resident_gate.set()
+        for p in self.procs:
+            if p.poll() is None:
+                p.terminate()
+        for p in self.procs:
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                p.kill()
         self.srv.shutdown()
         self.srv.server_close()
         shutil.rmtree(self.tmp, ignore_errors=True)
@@ -433,7 +456,9 @@ class ApplyTest(Base):
         self.assertEqual(self.bank.facts["F6"]["state"], "invalidated")
         self.assertNotIn("O6", [o["id"] for o in self.bank.obs])
         self.assertEqual(self.bank.facts["F1"]["state"], "valid")
-        self.assertFalse((self.tmp / "cache.json").exists())    # 常驻层缓存清掉，下次开场重新归纳
+        cached = json.loads((self.tmp / "cache.json").read_text())
+        self.assertTrue(cached.get("invalidated"))      # 旧缓存失效且不留旧原则文本，下次重新归纳
+        self.assertFalse(cached.get("text"))
         ledger = self.state()["ledger"]
         self.assertEqual(len(ledger), 1)
         self.assertEqual(ledger[0]["entries"][0]["facts"][0]["id"], "F6")
@@ -584,28 +609,556 @@ class ParseTest(unittest.TestCase):
                 p(bad)
 
 
+class AuditCacheTest(Base):
+    def test_default_audit_leaves_cache_and_epoch_untouched(self):
+        self.seed()
+        cache = self.tmp / "cache.json"
+        cache.write_text('{"generated_at": 123, "text": "别动我"}')
+        epoch = pathlib.Path(str(cache) + ".epoch")
+        code, out = self.run_mode()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(cache.read_text(), '{"generated_at": 123, "text": "别动我"}')
+        self.assertFalse(epoch.exists())
+
+
 class CronLineTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.setup_mod = load("setup", {"HINDSIGHT_API_URL": "http://127.0.0.1:9"})
 
-    def test_line_runs_sync_then_tidy(self):
-        line = self.setup_mod.cron_line("/usr/bin/python3", pathlib.Path("/home/u/.hindsight"), 3,
-                                        ["coding-agent::a", "coding-agent::b"])
+    def test_line_runs_sync_then_tidy_then_preheat(self):
+        with mock.patch.dict(os.environ, {"HINDSIGHT_CACHE_FILE": "/tmp/hpe-cron/c.json"}):
+            line = self.setup_mod.cron_line("/usr/bin/python3", pathlib.Path("/home/u/.hindsight"), 3,
+                                            ["coding-agent::a", "coding-agent::b"])
         self.assertTrue(line.startswith("0 3 * * * "), line)
         self.assertIn("--apply --bank coding-agent::a --bank coding-agent::b", line)
-        self.assertLess(line.index("personal-sync.py"), line.index("personal-tidy.py"))
+        i_sync = line.index("personal-sync.py")
+        i_tidy = line.index("personal-tidy.py")
+        i_inject = line.index("personal-inject.py")
+        self.assertLess(i_sync, i_tidy)
+        self.assertLess(i_tidy, i_inject)
+        self.assertIn("--refresh", line[i_inject:])
         self.assertIn("personal-sync.log", line)
         self.assertIn("personal-tidy.log", line)
+        self.assertIn("/tmp/hpe-cron/personal-inject.log", line)
         self.assertNotIn("%", line)                    # crontab 里 % 有特殊含义
-        self.assertEqual(line.count(";"), 1)           # 同一行：装卸都按 personal-sync.py 认这一行
+        self.assertEqual(line.count(";"), 2)           # 同一行：装卸都按 personal-sync.py 认这一行
 
     def test_line_is_valid_shell_for_cron(self):
-        for banks in ([], ["coding-agent::a"], ["a b", "x;y"]):
-            line = self.setup_mod.cron_line("/opt/py bin/python3", "/home/u/.hindsight", 23, banks)
-            cmd = " ".join(line.split()[5:])           # 五个时间字段之后是交给 shell 的命令
-            r = subprocess.run(["sh", "-n", "-c", cmd], capture_output=True, text=True)
-            self.assertEqual(r.returncode, 0, (line, r.stderr))
+        with mock.patch.dict(os.environ, {"HINDSIGHT_CACHE_FILE": "/tmp/hpe cache/c.json"}):
+            for banks in ([], ["coding-agent::a"], ["a b", "x;y"]):
+                line = self.setup_mod.cron_line("/opt/py bin/python3", "/home/u/.hindsight", 23, banks)
+                cmd = " ".join(line.split()[5:])           # 五个时间字段之后是交给 shell 的命令
+                r = subprocess.run(["sh", "-n", "-c", cmd], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, (line, r.stderr))
+                tokens = shlex.split(cmd)
+                self.assertIn("--refresh", tokens)
+                self.assertIn("/tmp/hpe cache/personal-inject.log", tokens)
+
+    def test_inject_log_path_matches_script_and_timeout_parse(self):
+        for cache_env in (None, "", "/tmp/custom cache/p.json"):
+            env = {"HOME": "/tmp/hpe-fake-home", "HINDSIGHT_API_URL": "http://127.0.0.1:9"}
+            with mock.patch.dict(os.environ, env, clear=False):
+                if cache_env is None:
+                    os.environ.pop("HINDSIGHT_CACHE_FILE", None)
+                else:
+                    os.environ["HINDSIGHT_CACHE_FILE"] = cache_env
+                inj = load("personal-inject", dict(os.environ))
+                self.assertEqual(self.setup_mod._inject_log_path(), inj._log_path())
+                if cache_env is None or cache_env == "":
+                    self.assertEqual(inj._log_path().name, "personal-inject.log")
+                    self.assertEqual(inj._log_path().parent, pathlib.Path("/tmp/hpe-fake-home/.hindsight"))
+
+        for raw, expected in (("300", 300.0), ("600.5", 600.5), ("nan", 300.0), ("inf", 300.0),
+                              ("0", 300.0), ("-1", 300.0), ("oops", 300.0)):
+            with mock.patch.dict(os.environ, {"HINDSIGHT_RESIDENT_REFLECT_TIMEOUT": raw}):
+                self.assertEqual(self.setup_mod._reflect_timeout_seconds(), expected)
+        with mock.patch.dict(os.environ, {"HINDSIGHT_RESIDENT_REFLECT_TIMEOUT": "450"}):
+            self.assertEqual(self.setup_mod._reflect_timeout_seconds(), 450.0)
+
+
+class SetupPreheatTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="hpe-preheat-test-"))
+        with mock.patch.dict(os.environ, {"HINDSIGHT_API_URL": "http://127.0.0.1:9"}, clear=False):
+            self.setup_mod = load("setup", dict(os.environ))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_preheat_runs_repo_script_and_tolerates_failures(self):
+        cache = self.tmp / "not-yet-dir" / "sub" / "c.json"
+        env = {"HINDSIGHT_CACHE_FILE": str(cache), "HINDSIGHT_RESIDENT_REFLECT_TIMEOUT": "300"}
+        log_file = cache.parent / "personal-inject.log"
+
+        with mock.patch.dict(os.environ, env), mock.patch.object(self.setup_mod.subprocess, "run") as run:
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                self.setup_mod.preheat_cache("/py bin/python3", str(self.tmp / "hindsight"))
+            self.assertEqual(err.getvalue(), "")
+            args, kwargs = run.call_args
+            self.assertEqual(args[0], ["/py bin/python3", str(self.setup_mod.HERE / "personal-inject.py"), "--preheat"])
+            self.assertTrue(kwargs["check"])
+            self.assertEqual(kwargs["stdin"], subprocess.DEVNULL)
+            self.assertEqual(kwargs["timeout"], 360.0)
+            self.assertEqual(kwargs["stdout"].name, str(log_file))
+            self.assertTrue(log_file.parent.is_dir())
+
+        for failure in (subprocess.CalledProcessError(1, "preheat"),
+                        subprocess.TimeoutExpired("preheat", 360),
+                        OSError("no exec")):
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch.object(self.setup_mod.subprocess, "run", side_effect=failure):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.setup_mod.preheat_cache("/usr/bin/python3", str(self.tmp / "hindsight"))
+                msg = err.getvalue()
+                self.assertIn("不影响安装", msg)
+                self.assertIn("--refresh", msg)
+                self.assertIn(str(log_file), msg)
+
+
+class InjectTest(unittest.TestCase):
+    """personal-inject.py 缓存、超时、锁与后台刷新的行为测试（全部隔离在 tmp + stub API）。"""
+
+    def setUp(self):
+        global BANK
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="hpe-inject-test-"))
+        self.home = self.tmp / "home"
+        self.home.mkdir()
+        self.cache = self.tmp / "cache.json"
+        self.log = self.tmp / "personal-inject.log"
+        self.procs = []
+        self.bank = BANK = FakeBank()
+        self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.srv.serve_forever, daemon=True).start()
+        self.url = "http://127.0.0.1:%d" % self.srv.server_address[1]
+        with mock.patch.dict(os.environ, {"HINDSIGHT_API_URL": self.url,
+                                          "HINDSIGHT_CACHE_FILE": str(self.cache)}, clear=False):
+            self.tidy = load("personal-tidy", {
+                "HINDSIGHT_API_URL": self.url,
+                "HINDSIGHT_PERSONAL_BANK": "personal",
+                "HINDSIGHT_TIDY_STATE": str(self.tmp / "tidy-state.json"),
+                "HINDSIGHT_TIDY_REPORT": str(self.tmp / "tidy-report.md"),
+                "HINDSIGHT_TIDY_BATCH": "5",
+                "HINDSIGHT_CACHE_FILE": str(self.cache),
+            })
+        self.tidy.CACHE_PATH = self.cache
+
+    def tearDown(self):
+        if self.bank.resident_gate is not None:
+            self.bank.resident_gate.set()
+        for p in self.procs:
+            if p.poll() is None:
+                p.terminate()
+        for p in self.procs:
+            try:
+                p.wait(timeout=5)
+            except Exception:
+                p.kill()
+            for stream in (p.stdout, p.stderr):
+                if stream is not None and not stream.closed:
+                    stream.close()
+        self.srv.shutdown()
+        self.srv.server_close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _inject(self, **extra):
+        env = {
+            "HINDSIGHT_API_URL": self.url,
+            "HINDSIGHT_PERSONAL_BANK": "personal",
+            "HINDSIGHT_CACHE_FILE": str(self.cache),
+            "HOME": str(self.home),
+        }
+        env.update({k: v for k, v in extra.items() if v is not None})
+        with mock.patch.dict(os.environ, env, clear=False):
+            os.environ.pop("HINDSIGHT_RESIDENT_REFLECT_TIMEOUT", None)
+            if extra.get("HINDSIGHT_RESIDENT_REFLECT_TIMEOUT") is not None:
+                os.environ["HINDSIGHT_RESIDENT_REFLECT_TIMEOUT"] = extra["HINDSIGHT_RESIDENT_REFLECT_TIMEOUT"]
+            mod = load("personal-inject", env)
+        mod.CACHE = self.cache
+        return mod
+
+    def _run_main(self, mod, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = mod.main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def _child_env(self, **extra):
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(self.home),
+            "HINDSIGHT_API_URL": self.url,
+            "HINDSIGHT_CACHE_FILE": str(self.cache),
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+        env.update(extra)
+        return env
+
+    def _script_cmd(self, args):
+        return [sys.executable, "-B", str(ROOT / "scripts" / "personal-inject.py")] + args
+
+    def _run_script(self, args, timeout=10):
+        return subprocess.run(self._script_cmd(args), input=b"", capture_output=True,
+                              timeout=timeout, env=self._child_env())
+
+    def _wait_until(self, pred, timeout=10, msg="条件超时未满足"):
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            if pred():
+                return True
+            time.sleep(0.05)
+        raise AssertionError(msg)
+
+    def _cache_text(self):
+        try:
+            return json.loads(self.cache.read_text()).get("text") or ""
+        except Exception:
+            return ""
+
+    def _worker_marks(self):
+        try:
+            lines = self.log.read_text().splitlines()
+        except OSError:
+            return []
+        return [l for l in lines if l.startswith("[worker] done") or l.startswith("[worker] failed")]
+
+    def _write_cache(self, text="旧原则", age=90000):
+        self.cache.write_text(json.dumps({"generated_at": time.time() - age, "text": text}))
+
+    def test_reflect_timeout_default_override_and_fallback(self):
+        mod = self._inject()
+        timeouts = []
+
+        def fake_urlopen(req, timeout=None):
+            timeouts.append(timeout)
+            return io.BytesIO(b'{"text": "ok"}')
+
+        cases = [(None, 300.0), ("450", 450.0), ("0", 300.0), ("-5", 300.0),
+                 ("abc", 300.0), ("nan", 300.0), ("inf", 300.0), ("-inf", 300.0)]
+        with mock.patch.object(mod.urllib.request, "urlopen", side_effect=fake_urlopen):
+            for raw, expected in cases:
+                with self.subTest(raw=raw), mock.patch.dict(os.environ, clear=False):
+                    if raw is None:
+                        os.environ.pop("HINDSIGHT_RESIDENT_REFLECT_TIMEOUT", None)
+                    else:
+                        os.environ["HINDSIGHT_RESIDENT_REFLECT_TIMEOUT"] = raw
+                    self.assertEqual(mod.reflect(), "ok")
+                    self.assertEqual(timeouts[-1], expected)
+
+    def test_fresh_cache_emits_without_network_or_worker(self):
+        mod = self._inject()
+        self._write_cache("新鲜原则", age=60)
+        with mock.patch.object(mod, "reflect") as rf, mock.patch.object(mod.subprocess, "Popen") as pop:
+            code, out, _ = self._run_main(mod, ["SessionStart", "--hook"])
+        self.assertEqual(code, 0)
+        data = json.loads(out)
+        self.assertEqual(data["hookSpecificOutput"]["hookEventName"], "SessionStart")
+        self.assertIn("新鲜原则", data["hookSpecificOutput"]["additionalContext"])
+        rf.assert_not_called()
+        pop.assert_not_called()
+
+    def test_stale_cache_served_first_and_worker_detached(self):
+        mod = self._inject()
+        self._write_cache("旧原则甲", age=90000)
+        for argv in (["SessionStart"], ["SessionStart", "--hook"]):
+            with self.subTest(argv=argv), \
+                    mock.patch.object(mod, "reflect") as rf, \
+                    mock.patch.object(mod.subprocess, "Popen") as pop:
+                code, out, _ = self._run_main(mod, argv)
+                self.assertEqual(code, 0)
+                self.assertIn("旧原则甲", json.loads(out)["hookSpecificOutput"]["additionalContext"])
+                rf.assert_not_called()
+                self.assertEqual(pop.call_count, 1)
+                pop_args, pop_kwargs = pop.call_args
+                self.assertEqual(pop_args[0][-1], "--worker")
+                self.assertEqual(pop_kwargs["stdin"], subprocess.DEVNULL)
+                self.assertTrue(pop_kwargs["start_new_session"])
+                self.assertTrue(pop_kwargs["close_fds"])
+                self.assertEqual(pop_kwargs["stdout"].name, str(self.log))
+                self.assertIs(pop_kwargs["stdout"], pop_kwargs["stderr"])
+
+        # 日志文件打不开（这里是同名目录）时退回 devnull，旧缓存照样先输出、worker 照样拉起
+        if self.log.exists():
+            self.log.unlink()
+        self.log.mkdir()
+        with mock.patch.object(mod, "reflect") as rf, mock.patch.object(mod.subprocess, "Popen") as pop:
+            code, out, _ = self._run_main(mod, ["SessionStart", "--hook"])
+        self.assertEqual(code, 0)
+        self.assertIn("旧原则甲", out)
+        rf.assert_not_called()
+        self.assertEqual(pop.call_count, 1)
+        self.assertEqual(pop.call_args[1]["stdout"].name, os.devnull)
+
+    def test_missing_cache_hook_nonblocking_manual_sync(self):
+        mod = self._inject()
+        with mock.patch.object(mod, "reflect") as rf, \
+                mock.patch.object(mod, "start_background_refresh") as bg:
+            code, out, _ = self._run_main(mod, ["SessionStart", "--hook"])
+            self.assertEqual((code, out), (0, ""))
+            rf.assert_not_called()
+            bg.assert_called_once_with()
+
+        with mock.patch.object(mod, "reflect", return_value="手动同步生成的原则") as rf:
+            code, out, _ = self._run_main(mod, ["SessionStart"])
+            self.assertEqual(code, 0)
+            rf.assert_called_once_with()
+        self.assertIn("手动同步生成的原则", json.loads(out)["hookSpecificOutput"]["additionalContext"])
+        saved = json.loads(self.cache.read_text())
+        self.assertEqual(saved["text"], "手动同步生成的原则")
+        self.assertIn("write_id", saved)
+        self.assertFalse(list(self.tmp.glob("*.tmp")))
+
+    def test_placeholder_and_corrupt_cache_nonblocking_in_default_mode(self):
+        mod = self._inject()
+        for content in ('{"generated_at": 0, "text": "", "invalidated": true}', "{broken json", "{}"):
+            with self.subTest(content=content):
+                self.cache.write_text(content)
+                with mock.patch.object(mod, "reflect") as rf, \
+                        mock.patch.object(mod.subprocess, "Popen") as pop:
+                    code, out, _ = self._run_main(mod, ["SessionStart"])
+                self.assertEqual((code, out), (0, ""))
+                rf.assert_not_called()
+                self.assertEqual(pop.call_count, 1)
+
+    def test_preheat_refresh_worker_modes_and_exit_codes(self):
+        mod = self._inject()
+        self._write_cache("新鲜原则", age=10)
+        with mock.patch.object(mod, "reflect") as rf:
+            code, out, _ = self._run_main(mod, ["--preheat"])
+            self.assertEqual((code, out), (0, ""))
+            rf.assert_not_called()
+
+        self._write_cache("过期原则", age=90000)
+        with mock.patch.object(mod, "reflect", return_value="预热新原则") as rf:
+            code, out, _ = self._run_main(mod, ["--preheat"])
+            self.assertEqual((code, out), (0, ""))
+            rf.assert_called_once_with()
+        self.assertEqual(self._cache_text(), "预热新原则")
+
+        with mock.patch.object(mod, "reflect", return_value="强制刷新原则") as rf:
+            code, out, _ = self._run_main(mod, ["--refresh"])
+            self.assertEqual((code, out), (0, "强制刷新原则\n"))
+            rf.assert_called_once_with()
+
+        self._write_cache("当前旧原则", age=90000)
+        before = self.cache.read_bytes()
+        with mock.patch.object(mod, "reflect", side_effect=RuntimeError("api down")):
+            code, _, err = self._run_main(mod, ["--preheat"])
+            self.assertEqual(code, 1)
+            self.assertIn("预热失败", err)
+            code, _, err = self._run_main(mod, ["--refresh"])
+            self.assertEqual(code, 1)
+            self.assertIn("刷新失败", err)
+        self.assertEqual(self.cache.read_bytes(), before)
+
+        with mock.patch.object(mod, "reflect", return_value="   "):
+            self.assertEqual(self._run_main(mod, ["--refresh"])[0], 1)
+            self.assertEqual(self.cache.read_bytes(), before)
+
+        with mock.patch.object(mod, "reflect", side_effect=RuntimeError("worker err")):
+            code, out, err = self._run_main(mod, ["--worker"])
+        self.assertEqual((code, out), (0, ""))
+        self.assertIn("[worker] failed", err)
+
+        with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(io.StringIO()):
+            mod.main(["--hook", "--refresh"])
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_singleflight_blocking_double_check_and_worker_nb(self):
+        mod = self._inject()
+        lock_path = pathlib.Path(str(self.cache) + ".lock")
+        with open(str(lock_path), "a+") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            with mock.patch.object(mod, "reflect") as rf:
+                self.assertIsNone(mod.refresh(force=False, wait=False))
+                rf.assert_not_called()
+
+            got = []
+            t = threading.Thread(target=lambda: got.append(mod.refresh(force=False, wait=True)))
+            t.start()
+            try:
+                time.sleep(0.1)
+                self.assertTrue(t.is_alive())
+                mod.save_cache("另一个进程刚写好的原则")
+            finally:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+            t.join(timeout=3)
+        self.assertEqual(got, ["另一个进程刚写好的原则"])
+
+        # reflect 抛异常时锁也会释放（force=True 确保忽略上面刚写入的新鲜缓存）
+        with mock.patch.object(mod, "reflect", side_effect=[RuntimeError("x"), "恢复后的原则"]):
+            with self.assertRaises(RuntimeError):
+                mod.refresh(force=True, wait=True)
+            self.assertEqual(mod.refresh(force=True, wait=True), "恢复后的原则")
+
+    def test_cache_validation_and_atomic_0600_write(self):
+        mod = self._inject()
+        for raw in ('{}', '{"text": "   "}', '[1, 2]', 'not json'):
+            self.cache.write_text(raw)
+            self.assertIsNone(mod.load_cache())
+        self.cache.write_text('{"generated_at": 0, "text": "", "invalidated": true}')
+        self.assertIsNotNone(mod.load_cache())
+        self.assertFalse(mod.cache_fresh(json.loads(self.cache.read_text())))
+
+        now = time.time()
+        for ts in (now + 100, now - 90000, True, "123", float("nan")):
+            self.assertFalse(mod.cache_fresh({"generated_at": ts, "text": "x"}))
+        self.assertTrue(mod.cache_fresh({"generated_at": now, "text": "x"}))
+
+        mod.save_cache("需要保护权限的原则")
+        self.assertEqual(stat.S_IMODE(self.cache.stat().st_mode), 0o600)
+        self.assertFalse(list(self.tmp.glob("*.tmp")))
+
+        before = self.cache.read_bytes()
+        with mock.patch.object(mod.os, "replace", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                mod.save_cache("写不进去")
+        self.assertEqual(self.cache.read_bytes(), before)
+        self.assertFalse(list(self.tmp.glob("*.tmp")))
+
+    def test_drop_cache_invalidates_inflight_and_survives_errors(self):
+        mod = self._inject()
+        epoch_path = pathlib.Path(str(self.cache) + ".epoch")
+        self._write_cache("退役前的原则", age=1)
+        epoch0 = epoch_path.read_text() if epoch_path.exists() else ""
+
+        def slow_then_retire():
+            self.tidy.drop_cache()
+            return "基于退役前数据算出的旧结果"
+
+        with mock.patch.object(mod, "reflect", side_effect=slow_then_retire):
+            self.assertIsNone(mod.refresh(force=True, wait=True))
+        self.assertTrue(self.cache.exists())
+        self.assertTrue(json.loads(self.cache.read_text()).get("invalidated"))
+        self.assertEqual(self._cache_text(), "")
+        self.assertNotEqual(epoch_path.read_text(), epoch0)
+
+        # save 之后才发现 epoch 变了，且文件仍归本次写入 -> 覆写成失效占位，不留文件缺失窗口
+        orig_save = mod.save_cache
+
+        def save_then_bump_epoch(text):
+            wid = orig_save(text)
+            epoch_path.write_text("externally-changed")
+            return wid
+
+        with mock.patch.object(mod, "reflect", return_value="必须丢弃的新文本"), \
+                mock.patch.object(mod, "save_cache", side_effect=save_then_bump_epoch):
+            self.assertIsNone(mod.refresh(force=True, wait=True))
+        self.assertTrue(self.cache.exists())
+        self.assertTrue(json.loads(self.cache.read_text()).get("invalidated"))
+        self.assertNotIn("必须丢弃的新文本", self.cache.read_text())
+
+        # drop_cache 自身遇 OSError 永不外抛（保底删缓存、清理 tmp）
+        self._write_cache("旧缓存", age=1)
+        with mock.patch("os.replace", side_effect=OSError("disk full")):
+            self.tidy.drop_cache()
+        self.assertFalse(self.cache.exists())
+        self.assertFalse(list(self.tmp.glob("*.tmp")))
+
+    def test_apply_ledger_saved_when_epoch_write_fails(self):
+        def run_tidy(argv):
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                return self.tidy.main(argv)
+
+        self.bank.add("F1", "用户偏好直接给结论", "doc-ledger", [])
+        self.bank.observe("O1", "[A] 用户偏好直接给结论", ["F1"])
+        self.assertEqual(run_tidy([]), 0)
+        st = json.loads((self.tmp / "tidy-state.json").read_text())
+        n = next(iter(st["items"].values()))["n"]
+
+        self._write_cache("未失效的旧缓存", age=1)
+        self.assertEqual(run_tidy([]), 0)
+        self.assertEqual(self._cache_text(), "未失效的旧缓存")
+        self.assertFalse(pathlib.Path(str(self.cache) + ".epoch").exists())  # 默认 audit 不碰缓存/epoch
+
+        real_replace = os.replace
+
+        def fail_epoch_replace(src, dst):
+            if str(dst).endswith(".epoch"):
+                raise OSError("simulated epoch write failure")
+            return real_replace(src, dst)
+
+        with mock.patch("os.replace", side_effect=fail_epoch_replace):
+            code = run_tidy(["--apply", str(n)])
+        self.assertEqual(code, 0)
+        saved = json.loads((self.tmp / "tidy-state.json").read_text())
+        self.assertEqual(len(saved["ledger"]), 1)
+        self.assertEqual(saved["ledger"][0]["numbers"], [n])
+        self.assertEqual(self.bank.facts["F1"]["state"], "invalidated")
+
+    def test_subprocess_manual_cold_sync_matches_issue_repro(self):
+        self.bank.resident_text = "慢后端归纳出的通用原则"
+        r = self._run_script(["SessionStart"], timeout=10)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        data = json.loads(r.stdout.decode())
+        self.assertEqual(data["hookSpecificOutput"]["hookEventName"], "SessionStart")
+        self.assertIn("慢后端归纳出的通用原则", data["hookSpecificOutput"]["additionalContext"])
+        self.assertEqual(self._cache_text(), "慢后端归纳出的通用原则")
+        self.assertEqual(self.bank.resident_calls, 1)
+
+        # 缓存新鲜时再次运行走缓存，不再调 reflect
+        r2 = self._run_script(["SessionStart", "--hook"], timeout=5)
+        self.assertEqual(r2.returncode, 0)
+        self.assertIn("慢后端归纳出的通用原则", r2.stdout.decode())
+        self.assertEqual(self.bank.resident_calls, 1)
+
+    def test_subprocess_hook_cold_does_not_wait_for_reflect_or_hold_pipe(self):
+        gate = threading.Event()
+        self.bank.resident_gate = gate
+        self.bank.resident_text = "后台慢生成的原则"
+        try:
+            # gate 未放行（reflect 仍在服务端阻塞）：若 worker 继承了 stdout/stderr 管道，
+            # capture_output 会等管道 EOF 直到 timeout=5 超时失败。
+            r = self._run_script(["SessionStart", "--hook"], timeout=5)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout, b"")
+            self._wait_until(lambda: self.bank.resident_calls >= 1, timeout=3,
+                             msg="后台 worker 未在预期时间内开始 reflect")
+        finally:
+            gate.set()
+
+        self._wait_until(lambda: self._cache_text() == "后台慢生成的原则", timeout=10)
+        self._wait_until(lambda: len(self._worker_marks()) >= 1, timeout=5)
+        self.assertTrue(all(m.startswith("[worker] done") for m in self._worker_marks()))
+        self.assertEqual(self.bank.resident_calls, 1)
+
+    def test_subprocess_concurrent_hook_workers_do_single_reflect(self):
+        gate = threading.Event()
+        self.bank.resident_gate = gate
+        self.bank.resident_text = "单飞原则"
+        procs = []
+        for _ in range(4):
+            p = subprocess.Popen(self._script_cmd(["SessionStart", "--hook"]),
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, env=self._child_env())
+            self.procs.append(p)
+            procs.append(p)
+        for p in procs:
+            self.assertEqual(p.wait(timeout=5), 0)
+        try:
+            self._wait_until(lambda: self.bank.resident_calls >= 1, timeout=5)
+            time.sleep(0.4)  # winner 阻塞在 gate 上持锁；其余 3 个 worker 应抢锁失败直接退出
+            self.assertEqual(self.bank.resident_calls, 1)
+        finally:
+            gate.set()
+
+        self._wait_until(lambda: self._cache_text() == "单飞原则", timeout=10)
+        self._wait_until(lambda: len(self._worker_marks()) >= 4, timeout=10)
+        self.assertTrue(all(m.startswith("[worker] done") for m in self._worker_marks()))
+        self.assertEqual(self.bank.resident_calls, 1)
+
+    def test_subprocess_refresh_failure_returns_1_and_keeps_old_cache(self):
+        self._write_cache("旧原则不能丢", age=10)
+        before = self.cache.read_bytes()
+        self.bank.resident_code = 500
+        r = self._run_script(["--refresh"], timeout=10)
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stdout, b"")
+        self.assertTrue(r.stderr)
+        self.assertEqual(self.cache.read_bytes(), before)
 
 
 class SyncStateTest(Base):

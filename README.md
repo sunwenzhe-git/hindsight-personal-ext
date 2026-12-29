@@ -53,11 +53,11 @@ Hindsight 的 bank 之间**完全隔离**。混在一个库里，就做不到「
 |---|---|---|
 | 什么时候 | 会话开场（SessionStart） | 每次提问（UserPromptSubmit） |
 | 放什么 | 影响每一次回复的通用沟通与协作原则 | 只在特定任务里用得上的原则（写 PPT、排查问题、做分享…） |
-| 怎么来 | `reflect` 归纳，24 小时缓存 | `recall` 按这句话检索，按分数过滤 |
-| 成本 | 首次十几秒（调 LLM），之后读缓存 | 秒级检索，不走 LLM 推理 |
-| 不命中时 | 连缓存都没有就静默退出 | 没有达到阈值就什么都不注入 |
+| 怎么来 | `reflect` 归纳，24 小时缓存 + 安装/cron 预热与后台刷新 | `recall` 按这句话检索，按分数过滤 |
+| 成本 | 日常读缓存毫秒级；reflect 走预热或后台，不堵会话 | 秒级检索，不走 LLM 推理 |
+| 不命中时 | 有旧缓存先用旧缓存；无可用文本则后台刷新、本次静默退出 | 没有达到阈值就什么都不注入 |
 
-实现上：`personal-inject.py` 用 `MAX_AGE = 24h` 判断缓存是否新鲜；`personal-recall.py` 只取 `types: ["observation"]`，按 `scores.final >= HINDSIGHT_RECALL_THRESHOLD` 过滤，最多 `HINDSIGHT_RECALL_MAX` 条；提问短于 4 个字符直接跳过。
+实现上：`personal-inject.py` 用 `MAX_AGE = 24h` 判断缓存是否新鲜，宿主 hook 带 `--hook` 调用（不在前台等网络），`HINDSIGHT_RESIDENT_REFLECT_TIMEOUT` 控制 reflect 超时（默认 300s）；`personal-recall.py` 只取 `types: ["observation"]`，按 `scores.final >= HINDSIGHT_RECALL_THRESHOLD` 过滤，最多 `HINDSIGHT_RECALL_MAX` 条；提问短于 4 个字符直接跳过。
 
 ### 4. 搬运的是原文，重抽的是 personal 库自己
 
@@ -92,7 +92,7 @@ Hindsight 的 bank 之间**完全隔离**。混在一个库里，就做不到「
 
 - **常驻层只放通用原则**：开发机上实测 11 条 / 538 字符；不是把所有原则都塞进去。
 - **按需层只注入相关的**：分数低于阈值不注入，宁可不注入也不凑数；最多 5 条。
-- **用缓存摊薄成本**：常驻层的 reflect 每天最多跑一次，开场读缓存（毫秒级）；reflect 不可用时用旧缓存，连缓存都没有就静默退出，绝不挡住会话。
+- **用缓存与预热摊薄成本**：常驻层结果缓存 24h，安装收尾和每日搬运后预热，平时开场只读缓存（毫秒级）；缓存过期时先出旧缓存并后台刷新，reflect 不可用时也不挡住会话。
 - **失败不打扰**：recall 服务不可用、没有命中、输入太短，都直接返回空，不往会话里塞错误。
 
 ### 8. 幂等、可卸载、不动用户数据
@@ -150,7 +150,7 @@ Hindsight 的 bank 之间**完全隔离**。混在一个库里，就做不到「
 
 | 组件 | 文件 | 职责 | 触发方式 |
 |---|---|---|---|
-| 安装器 | `install.sh` + `scripts/setup.py` | 建/更新 personal 库、给仓库库加词表、挂 hook、写 cron；幂等、可回滚 | 手动执行 |
+| 安装器 | `install.sh` + `scripts/setup.py` | 建/更新 personal 库、给仓库库加词表、挂 hook、写 cron、尽力预热常驻缓存；幂等、可回滚 | 手动执行 |
 | npm CLI | `bin/cli.js` | 薄封装 `init` / `update` / `uninstall`，透传参数与退出码 | `hpe …` |
 | 搬运 | `scripts/personal-sync.py` | 从仓库库捞出带 `personal:*` 标签的记忆，取 chunk 原文，写进 personal 库重抽；状态去重 | cron 每天一次 / 手动 |
 | 常驻注入 | `scripts/personal-inject.py` | 会话开场调 `reflect` 归纳通用原则，结果缓存 24 小时；失败降级 | SessionStart hook |
@@ -179,7 +179,7 @@ Hindsight 的 bank 之间**完全隔离**。混在一个库里，就做不到「
    去重键：<repo_bank>::<chunk_id>，写成功才落状态；dry-run 默认不写
 
 ③ 注入 / 召回（宿主 hook）
-   SessionStart ──► personal-inject.py ──► reflect（24h 缓存）──► 常驻原则
+   SessionStart ──► personal-inject.py --hook ──► 读缓存（新鲜直接用；过期先出旧缓存并后台刷新）
    UserPromptSubmit ──► personal-recall.py ──► recall（final ≥ 阈值）──► 相关条目
    Pi：同一个扩展里做两层；已注入过常驻层就不再重复，命中标记就跳过
 
@@ -188,6 +188,7 @@ Hindsight 的 bank 之间**完全隔离**。混在一个库里，就做不到「
         └─► 第一遍：reflect（结构化输出）逐条判断留不留
               └─► 第二遍：留下来的条目用 recall 找相近条目配成对，reflect 逐对判断重复 / 矛盾
                     └─► 清单 ──► --apply 编号：PATCH 选中条目的来源事实 state=invalidated（--undo 可撤销）
+   常驻预热（同一 cron 行末尾）：personal-inject.py --refresh ──► 强制刷新常驻缓存（日志 personal-inject.log）
 
 ⑤ 验证（手动）
    personal-sync.py（dry-run）→ 看要搬哪些 chunk
@@ -200,7 +201,7 @@ Hindsight 的 bank 之间**完全隔离**。混在一个库里，就做不到「
 
 - **personal 库**（Hindsight bank，默认名 `personal`）：存搬运进来后重新抽取的事实与 observation；`retain_mission` / `observations_mission` 由 `config/personal-bank.json` 下发。
 - **仓库库**（每个项目一个）：本仓库只往里追加一组 `personal` 的 `entity_labels`，不动原有的 `knowledge` 组。
-- **本机文件**：脚本装到 `~/.hindsight/`；去重状态 `personal-sync-state.json`、常驻层缓存 `personal-principles.json`、日志 `personal-sync.log` 也在这里。整理用的 `personal-tidy-state.json`（编号、判断结果、退役台账）和 `personal-tidy-report.md`（整理清单）也在这里，这两个文件里是记忆原文，权限 0600。都是个人内容，**不随仓库分发**。
+- **本机文件**：脚本装到 `~/.hindsight/`；去重状态 `personal-sync-state.json`、常驻层缓存 `personal-principles.json`、日志 `personal-sync.log` 也在这里。整理用的 `personal-tidy-state.json`（编号、判断结果、退役台账）和 `personal-tidy-report.md`（整理清单）也在这里，这两个文件里是记忆原文，权限 0600；常驻缓存也是 0600，旁边另有锁文件（`personal-principles.json.lock`）、失效标记（`.epoch`）和刷新日志 `personal-inject.log`。这些本地运行文件在卸载时都会保留，也**不随仓库分发**。
 - **安装存档**：`~/.hindsight/personal-ext-install.json` 记仓库库 / 宿主 / cron 小时，供无参数重跑和 `update.sh` 使用；只存参数，不含密钥。
 - **仓库本身**：只有脚本和配置模板，没有任何个人数据。
 
@@ -229,7 +230,7 @@ Hindsight（自托管：API 8919 + 控制台 18919 + Postgres/pgvector）
 
 **每天定时（整理）**：搬运跑完后，`personal-tidy.py` 紧接着跑。它先把没审过的 observation 审一遍，再把新留下来的条目和相近条目配对判一遍（有没审过的才调模型，每批调一次 `reflect`，结果每批落盘），然后重写清单；这一步不改库。`--apply 编号` 才把选中条目底下的来源事实标成失效，对应的 observation 自动消失，或用剩下的来源重建。`--undo` 撤销上一次退役：原始事实恢复为有效，观察由整合自动重建（通常几秒内）。
 
-**会话启动（常驻注入）**：`personal-inject.py` 先看缓存是否在 24 小时内。新鲜就直接用；过期就调 `reflect` 重新归纳并写缓存；API 不可用且有旧缓存就用旧的；没有缓存就静默退出。输出 `hookSpecificOutput.additionalContext` 给宿主。
+**会话启动（常驻注入）**：宿主 hook 以 `personal-inject.py SessionStart --hook` 调用，绝不在前台等 reflect。缓存新鲜就直接输出；有旧缓存但已过期就先输出旧缓存并后台刷新；没有可用文本（缓存是失效占位/损坏文件，或还不存在）就拉起后台刷新并空输出退出。退役/撤销刚让旧缓存失效时，首场可能等后台刷新完才恢复注入——宁可这一场少注入，也不把刚退役的旧原则塞回去。手动不带 `--hook` 运行时：只有缓存文件完全不存在才前台同步 reflect（默认超时 300s）并落盘；已有缓存文件时与 `--hook` 一样优先读缓存/后台刷新。输出均为 `hookSpecificOutput.additionalContext`。所有刷新共用同一把文件锁，后台 worker 抢不到锁就退出，不会并发堆叠 LLM 调用。
 
 **每次提问（按需召回）**：`personal-recall.py` 从 stdin 读宿主事件 JSON，取出 `prompt`；短于 4 字符跳过；调 `recall` 取 observation，按 `scores.final` 过滤、截断到最多 5 条；没有命中就什么都不输出。失败静默，不打断会话。
 
@@ -318,6 +319,10 @@ HINDSIGHT_PYTHON=/usr/bin/python3 ./install.sh --host zcode --host trae
 
 幂等，重复跑不会重复挂。写宿主配置前会把原文件备份成 `*.hindsight-backup`（已有备份不覆盖），再原子写入。cron 里会自动带上 `--repo-bank` 指定的库，不会搬错库。
 
+**常驻层预热**：安装最后会做尽力预热（`--preheat`：缓存已新鲜或已有刷新在跑就不调 LLM 直接跳过；无新鲜缓存才同步调一次 reflect）。慢 LLM 后端首次 reflect 实测可能需要几十秒到 3 分钟甚至更久（有实测 165s 的案例），所以安装时会先打印提示；预热放在安装参数存档落盘之后，超时（reflect 超时 + 60s）或失败只告警、不影响安装成功。每日 cron 按「搬运 → 整理 → `personal-inject.py --refresh`」顺序强制刷新缓存（用 `--refresh` 而不是普通调用，避免缓存年龄差几分钟不满 24h 被误判新鲜而一直跳过）。预热/刷新日志统一在常驻缓存同目录的 `personal-inject.log`（默认 `~/.hindsight/personal-inject.log`）。
+
+**词表只对新写入生效（安装后的合理预期）**：安装器给仓库库追加的 `entity_labels` 只对**之后新写入**的记忆自动打 `personal:*` 标签，历史已写入的未打标记忆不会自动补标。因此新装的 `personal` 库一开始是空的，**不会装完立刻就有历史个人原则**；`personal-sync.py` 按 `personal:*` 标签捞片段（`any_strict`），只搬已经带标签的内容——装完手动跑一次 `personal-sync.py` 也不会把未打标的历史对话搬进来。想快速积累靠后续对话自然沉淀；确需回填历史文档要在 Hindsight 里 reprocess（成本高，先确认值得做）。
+
 ## 更新
 
 npm 全局模式：
@@ -353,11 +358,11 @@ git pull
 （有存档后不带参数即可；传参会覆盖存档里的对应项。）
 
 - **脚本会被覆盖**：`~/.hindsight/` 下的四个 python 脚本和 Pi 扩展会更新成仓库版本。
-- **hook 幂等**：已有条目会跳过，不会重复挂；如果你手改过 hook 条目本身，重装不会覆盖它——要重置就先 `./uninstall.sh` 再装。
-- **cron 幂等**：先删掉旧的 `personal-sync.py` 行再写新行，不会重复；新行会带 `--bank`。不传 `--repo-bank` 时跳过 cron，原有 cron 不动。
+- **hook 幂等与存量迁移**：已有的 personal 条目不会重复挂。安装器只给「安装器自己生成的独立组」里的存量 `personal-inject.py` 条目原地补 `--hook`（参数形式在 `args` 末尾加、字符串形式在 `command` 末尾加，解释器和脚本路径不动，首次改动前照常备份，再跑一次零写入）；混在官方 hook 同组、带 shell/env 包装或额外参数的自定义条目**不改写**。自定义条目想完全非阻塞可手动在命令末尾加 `--hook`（不加时过期缓存也会立即返回）。若要卸载后重装重置 hook，注意 `uninstall.sh` 会删除 `personal-ext-install.json` 安装存档——先备份该文件，或重装时显式带上原来的 `--repo-bank`/`--host` 参数，否则非 TTY 下无参重跑会报错。
+- **cron 幂等**：先删掉旧的 `personal-sync.py` 行再写新行（一行里串了搬运、整理、常驻缓存刷新，卸载也按 `personal-sync.py` 整行移除），不会重复；新行会带 `--bank`。不传 `--repo-bank` 时跳过 cron，原有 cron 不动；没有 cron 时也仍有过期先出旧缓存 + 后台刷新兜底。
 - **要重启宿主**：hook 配置在宿主启动时读取，新增或改动的条目重启后生效；只更新脚本文件的话，下一次 hook 调用就用新脚本。
 - **数据不动**：personal 库、仓库库、去重状态都不迁移、不清空。
-- **缓存最多旧 24 小时**：常驻层缓存每日刷新；要立刻生效就删 `~/.hindsight/personal-principles.json`。
+- **常驻缓存刷新**：常驻层缓存 24h 有效，安装与每日 cron 预热；要立刻按当前库内容重新生成，运行 `python3 ~/.hindsight/personal-inject.py --refresh`（不要手动删缓存文件——删文件后 `--hook` 首场只能先起后台刷新、当场无注入）。
 
 更新后按下一节验证。
 
@@ -383,13 +388,13 @@ python3 ~/.hindsight/personal-tidy.py --show     # 再看一遍清单，不连 A
 | 宿主 | 仓库记忆 | 个人常驻层 | 个人按需层 |
 |---|---|---|---|
 | Claude Code | 官方插件 | ✓ | ✓ |
-| Qoder | 用 Claude Code 的 hook 入口（官方无 Qoder 集成，但 hook 协议一致） | ✓ | ✓ |
+| Qoder（国际版 / 中国版） | 用 Claude Code 的 hook 入口（官方无 Qoder 集成，但 hook 协议一致） | ✓ | ✓ |
 | zcode | 官方插件 | ✓ | ✓ |
 | pi | 官方插件 | ✓ | ✓ |
 | Trae（Trae CN / 国际版） | 官方插件 | ✓ | ✓ |
 | 其他官方支持的 harness | ✓ | 需要照 `scripts/setup.py` 里的格式加一个分支 | |
 
-Qoder 的 hook 协议实测与 Claude Code 一致（stdin 带 `session_id` / `transcript_path` / `cwd` / `hook_event_name` / `stop_hook_active`，transcript 是同构 JSONL），所以直接用 Claude Code 的 hook 入口。两者配置格式略有差别：Qoder 用 `command + args`，Claude Code 用整条 `command` 字符串。
+Qoder 国际版配置在 `~/.qoder/settings.json`，中国版在 `~/.qoder-cn/settings.json`：安装器自动探测时识别任一目录；显式传 `--host qoder` 时存在哪个写哪个、两个都存在就都写、都不存在则跳过且不创建目录。`uninstall.sh` 同样清理这两个文件里的 personal 条目。Qoder 的 hook 协议实测与 Claude Code 一致（stdin 带 `session_id` / `transcript_path` / `cwd` / `hook_event_name` / `stop_hook_active`，transcript 是同构 JSONL），所以直接用 Claude Code 的 hook 入口；用户级 `settings.json` 里统一写整条 `command` 字符串（按 shell 引号规则拼绝对路径，不生成 `args` 字段，也不加 Trae 的 `version: 1`）。从旧版升级的存量 Qoder `args` 条目只会原地补 `--hook`、不强制改格式；如果想换成字符串形式，手动把 `command` 改为 `<python绝对路径> <personal-inject.py绝对路径> SessionStart --hook` 并删掉 `args`（用展开后的绝对路径，别在引号里写 shell 不会展开的 `~`）。
 
 Trae 的 hooks 在 `~/.trae-cn/hooks.json`（国际版 `~/.trae/hooks.json`），格式与 Claude Code 一致（整条 `command` 字符串、`timeout` 秒、顶层 `version: 1`），并且与官方 coding-agent 插件共用同一个文件；安装器只追加/移除含 `personal-inject.py` / `personal-recall.py` 的条目，不碰官方 hook。Trae 进程的 PATH 只有 `/usr/bin:/bin:/usr/sbin:/sbin`，安装时请用 `HINDSIGHT_PYTHON=/usr/bin/python3` 指定系统 python 的绝对路径。
 
@@ -405,6 +410,7 @@ Trae 的 hooks 在 `~/.trae-cn/hooks.json`（国际版 `~/.trae/hooks.json`）�
 | `HINDSIGHT_RECALL_THRESHOLD` | `0.15` | 按需层相关度阈值 |
 | `HINDSIGHT_RECALL_MAX` | `5` | 按需层最多注入几条 |
 | `HINDSIGHT_RESIDENT_QUERY` | 内置问句 | 常驻层归纳用的提问 |
+| `HINDSIGHT_RESIDENT_REFLECT_TIMEOUT` | `300` | 常驻层一次 reflect 的超时秒数（非法、非有限或 ≤0 回退 300）；需对宿主 / cron 进程环境可见才生效 |
 | `HINDSIGHT_CACHE_FILE` | `~/.hindsight/personal-principles.json` | 常驻层缓存 |
 | `HINDSIGHT_STATE_FILE` | `~/.hindsight/personal-sync-state.json` | 搬运去重状态 |
 | `HINDSIGHT_TIDY_STATE` | `~/.hindsight/personal-tidy-state.json` | 整理的编号、判断结果、退役台账 |
@@ -458,7 +464,7 @@ Trae 的 hooks 在 `~/.trae-cn/hooks.json`（国际版 `~/.trae/hooks.json`）�
 bash tests/check.sh
 ```
 
-仓库没有启用分支保护（与 atlas 现状一致）；PR 模板在 `.github/PULL_REQUEST_TEMPLATE.md`。
+`main` 启用了 ruleset（要求 PR 与 `Repo checks` 通过，创建者配置了 bypass 可直推，详见 `CONTRIBUTING.md`）；PR 模板在 `.github/PULL_REQUEST_TEMPLATE.md`。
 
 ## License
 

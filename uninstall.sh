@@ -83,7 +83,7 @@ def strip(path, needles):
         print(f"  已清 {path}")
 
 home = pathlib.Path.home()
-for p in (home / ".qoder-cn" / "settings.json", home / ".claude" / "settings.json",
+for p in (home / ".qoder" / "settings.json", home / ".qoder-cn" / "settings.json", home / ".claude" / "settings.json",
           home / ".zcode" / "cli" / "config.json", home / ".pi" / "agent" / "settings.json",
           home / ".trae-cn" / "hooks.json", home / ".trae" / "hooks.json"):
     strip(p, ["personal-inject.py", "personal-recall.py", "personal-memory.ts"])

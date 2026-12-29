@@ -50,6 +50,8 @@ Hindsight 的 bank 之间**完全隔离**（官方原文：「Banks are complete
 | 常驻 | 通用沟通与协作原则（11 条 / 538 字符） | `reflect`，query 限定「沟通与协作」并排除特定活动；每日缓存 | 首次 12s，之后 0.06s |
 | 按需 | 具体活动的原则 | `recall`，按 `scores.final` 卡阈值 | 0.2-0.3s |
 
+> 注：12s 是开发机直连后端的历史实测。接本地 CLI 桥接或推理模型时，首次 reflect 实测可达 165s 以上；因此 reflect 超时默认改为 300s（`HINDSIGHT_RESIDENT_REFLECT_TIMEOUT` 可调），刷新交给安装预热、每日 cron `--refresh` 和后台 worker 执行，宿主 hook 只读缓存或先出旧缓存（`--hook`），不再让开场会话同步等 reflect。
+
 ### 阈值怎么定的
 
 实测四个 query 的 `scores.final`：

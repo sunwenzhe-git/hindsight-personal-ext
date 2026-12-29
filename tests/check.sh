@@ -63,7 +63,7 @@ if ! out="$(python3 tests/personal_tidy_test.py -q 2>&1)"; then
 fi
 echo "  $(echo "$out" | tail -3 | tr '\n' ' ')"
 
-echo "[7/7] Trae 宿主 hook 与卸载（隔离 HOME，不碰真实宿主配置）"
+echo "[7/7] 宿主 hook 与卸载（隔离 HOME，不碰真实宿主配置）"
 if ! out="$(python3 tests/setup_hooks_test.py -q 2>&1)"; then
   echo "$out" | tail -40 >&2
   exit 1
